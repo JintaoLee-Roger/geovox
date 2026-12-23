@@ -15,7 +15,7 @@ dependencies = ["numpy", "websockets>=13", "matplotlib"]
 [project.optional-dependencies]
 mcp = ["mcp>=1.20,<2"]
 segy = ["cigsegy"]
-demo = ["scikit-image"]
+tools = ["scikit-image", "scipy"]
 
 [project.scripts]
 geovox = "geovox.cli:main"

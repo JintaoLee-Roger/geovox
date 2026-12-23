@@ -35,6 +35,7 @@ git clone https://github.com/JintaoLee-Roger/geovox.git
 cd geovox
 pip install -e .                 # core: numpy, websockets, matplotlib
 pip install -e ".[mcp]"          # optional: MCP server
+pip install -e ".[tools]"        # optional: isosurfaces, horizons from scattered points
 ```
 
 three.js is bundled, so the viewer works offline. Rendering images from Python uses a locally

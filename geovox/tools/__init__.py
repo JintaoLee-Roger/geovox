@@ -1,7 +1,7 @@
 """Light helpers that turn data into what a ``Viewer`` shows. Nothing in the viewer needs them.
 
-* ``horizon``        a surface from a depth grid (n0, n1) or scattered (N, 3) points, colored by
-                     a volume, by any per-node values or by depth
+* ``horizon``        a surface from a depth grid (n0, n1) or scattered (N, 3) points (needs
+                     scipy), colored by a volume, by any per-node values or by depth
 * ``isosurface``     the surface of a body in a volume (marching cubes; needs scikit-image)
 * ``section``        a vertical section along a polyline
 * ``tube``           a pipe along a path, e.g. a well log: radius and color follow values

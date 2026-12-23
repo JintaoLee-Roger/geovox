@@ -21,7 +21,7 @@ from pathlib import Path
 
 from .app.browse import App, _can_dialog, _is_loopback, _zarr_node
 from .readers import seisvol as seisvol_layer
-from .readers.optional import needs
+from .core.optional import needs
 from .viewer import Viewer
 from .readers.sources import Ask, Remembered, open_volume, parse_order
 

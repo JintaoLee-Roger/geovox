@@ -102,4 +102,5 @@ The state (`get_state`) and the patch share one shape; a patch holds only what c
 
 `geovox-mcp` (or `python -m geovox.mcp_server`) exposes the commands above as tools to any
 stdio MCP client. Give it the viewer's `GEOVOX_URL` and `GEOVOX_CONTROL_TOKEN`; for remote
-data use the forwarded local address.
+data use the forwarded local address. It needs the package `mcp`, which geovox does not install by
+default: `pip install "mcp>=1.20,<2"`. Python scripts use `SceneClient` and do not need it.

@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from ..core.grid import OnGrid, on_grid
-from .optional import needs
+from ..core.optional import needs
 
 SUFFIXES = ('.slmdb', '.szarr', '.snpy')
 

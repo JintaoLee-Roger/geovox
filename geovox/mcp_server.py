@@ -9,12 +9,15 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import numpy as np
-from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, ImageContent, TextContent
-from pydantic import Field
 
 from .core import fields
+from .core.optional import needs
 from .client import SceneClient
+
+with needs('The MCP tools', then='and start geovox-mcp again', error=SystemExit):
+    from mcp.server.fastmcp import FastMCP
+    from mcp.types import CallToolResult, ImageContent, TextContent
+    from pydantic import Field
 
 
 Axis = Literal[0, 1, 2, 'x', 'y', 'z']

@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from . import seisvol
-from .optional import needs
+from ..core.optional import needs
 
 RAW = ('.bin', '.dat', '.raw')
 SEGY = ('.sgy', '.segy')

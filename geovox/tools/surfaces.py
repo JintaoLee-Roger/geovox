@@ -6,6 +6,7 @@ Every function returns a dict that ``Viewer.add_mesh`` (or ``SceneClient.upsert_
 
 import numpy as np
 
+from ..core.optional import needs
 from .sampling import sample_volume
 
 
@@ -37,7 +38,8 @@ def horizon(depth, *, volume=None, values=None, step=1, cmap=None, clim=None, co
         values = None
     depth = np.asarray(depth, dtype=np.float64)
     if depth.ndim == 2 and depth.shape[1] == 3 and depth.shape[0] > 3:  # scattered points
-        from scipy.spatial import Delaunay
+        with needs('Horizons from scattered points', then='and try again', error=ImportError):
+            from scipy.spatial import Delaunay
         vertices = depth
         faces = Delaunay(vertices[:, :2]).simplices.astype(np.uint32)
         node_values = None if values is None else np.asarray(values, dtype=np.float64).ravel()
@@ -74,10 +76,12 @@ def isosurface(volume, level, *, step=1, margin=None, filter_sigma=None, color=N
             (e.g. 0 for a 0/1 label). None leaves them open.
     filter_sigma: Gaussian smoothing before contouring (needs scipy).
     """
-    from skimage.measure import marching_cubes
+    with needs('Isosurfaces', then='and try again', error=ImportError):
+        from skimage.measure import marching_cubes
     data = np.array(volume[::step, ::step, ::step], dtype=np.float32)
     if filter_sigma is not None:
-        from scipy.ndimage import gaussian_filter
+        with needs('Smoothed isosurfaces', then='and try again', error=ImportError):
+            from scipy.ndimage import gaussian_filter
         data = gaussian_filter(data, filter_sigma)
     if margin is not None:
         data[[0, -1], :, :] = margin

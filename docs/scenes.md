@@ -147,7 +147,7 @@ The functions of `geovox.tools` return what `add_mesh` takes: `v.add_mesh("top",
 
 | Function | Result |
 | --- | --- |
-| `horizon` | A surface from a depth grid or scattered points, colored by amplitude (`volume=`), by any values, or by depth (`values="depth"`) |
+| `horizon` | A surface from a depth grid or scattered points (needs scipy), colored by amplitude (`volume=`), by any values, or by depth (`values="depth"`) |
 | `isosurface` | A geobody or salt body. `margin` is the value outside the volume, so that bodies are closed at its border; `filter_sigma` smooths first. Needs scikit-image (and scipy for smoothing) |
 | `section` | A vertical section along a polyline |
 | `tube` | A pipe along a path, e.g. a well log: `radius` (in samples) and `values` may be one per position |
