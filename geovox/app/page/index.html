@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>geovox</title>
+  <style>
+    :root { --ink: #1d262d; --muted: #6f7d88; --faint: #a3afb8; --line: #e3e8ec; --accent: #1f6a96; --hover: #eef2f5; --tint: #e6f0f6; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; overflow: hidden; }
+    body { color: var(--ink); background: #fff;
+           font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif; }
+    [hidden] { display: none !important; }
+    button, input { font: inherit; color: inherit; }
+    button { border: 0; background: none; cursor: pointer; }
+    button:disabled { color: var(--faint); cursor: default; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    svg { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linejoin: round; stroke-linecap: round; }
+    .clip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* floats over the view, as wide as its content; the right side is the viewer's Settings */
+    header { position: absolute; z-index: 1; top: 12px; left: 12px; display: flex; align-items: center; height: 34px; padding: 0 2px;
+             max-width: max(250px, calc(100% - 340px)); background: #fff; border: 1px solid var(--line); border-radius: 8px; }
+    header button.tool { display: flex; align-items: center; flex: none; gap: 6px; height: 28px; padding: 0 9px; border-radius: 6px; }
+    header button.tool:hover:enabled { background: var(--hover); }
+    header button.tool svg { color: var(--accent); }
+    header button.tool:disabled svg { color: var(--faint); }
+    #names { display: flex; align-items: center; gap: 8px; min-width: 0; margin: 0 10px 0 4px; padding-left: 12px; border-left: 1px solid var(--line); }
+    #names:empty { display: none; }
+    #names strong { font-weight: 600; }
+    .chip { display: flex; align-items: center; gap: 3px; min-width: 0; height: 24px; padding: 0 3px 0 9px; border-radius: 12px; background: var(--tint); color: var(--accent); }
+    .chip button { display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border-radius: 9px; }
+    .chip button:hover { background: #cfe1ec; }
+    .chip svg { width: 10px; height: 10px; stroke-width: 1.8; }
+
+    #mount { position: absolute; inset: 0; }
+    .order { flex: none; height: 20px; padding: 0 6px; border-radius: 5px; color: var(--muted); font-size: 12px; }
+    .order:hover:enabled { background: var(--hover); color: var(--ink); }
+    .chip .order { width: auto; display: block; margin-left: 2px; padding: 0 4px; color: inherit; opacity: .75; }
+
+    #menu { position: absolute; z-index: 3; top: 52px; min-width: 210px; padding: 6px; background: #fff; border: 1px solid var(--line);
+            border-radius: 10px; box-shadow: 0 14px 44px #15293a2e, 0 2px 6px #15293a12; }
+    #menu p { margin: 4px 10px 6px; color: var(--muted); font-size: 12px; }
+    #menu .row { width: 100%; text-align: left; gap: 22px; font-variant-numeric: tabular-nums; }
+
+    #how { position: absolute; z-index: 3; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(380px, calc(100% - 24px)); padding: 16px 18px 14px;
+           background: #fff; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 14px 44px #15293a2e, 0 2px 6px #15293a12; }
+    #how-name { font-weight: 600; }
+    #how-note { margin: 2px 0 12px; color: var(--muted); font-size: 12px; }
+    #how label, #how-shape { display: flex; align-items: center; gap: 6px; margin: 7px 0; }
+    #how label > span:first-child, #how-shape > span:first-child { flex: 0 0 92px; color: var(--muted); }
+    #how input, #how select { flex: 1; min-width: 0; width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+    #how input:focus, #how select:focus { outline: none; border-color: var(--accent); }
+    #how input::placeholder { color: var(--faint); }
+    #how-check { min-height: 18px; margin: 12px 0; font-size: 12px; font-variant-numeric: tabular-nums; }
+    #how-check.bad { color: #9f3329; }
+    #how .foot { display: flex; justify-content: flex-end; gap: 6px; }
+    #how .foot button { height: 30px; padding: 0 14px; border-radius: 6px; }
+    #how-cancel:hover { background: var(--hover); }
+    #how-open { background: var(--accent); color: #fff; font-weight: 600; }
+    #how-open:disabled { background: var(--hover); color: var(--faint); }
+
+    #empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+             background: #f7f9fa; color: var(--muted); }
+    #empty svg { width: 72px; height: 72px; stroke-width: .45; color: #b4c2cc; }
+
+    #picker { position: absolute; z-index: 3; top: 52px; left: 12px; width: min(620px, calc(100% - 24px)); padding: 6px;
+              background: #fff; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 14px 44px #15293a2e, 0 2px 6px #15293a12; }
+    #path { display: block; width: 100%; height: 34px; padding: 0 10px; border: 1px solid transparent; border-radius: 6px; background: var(--hover); outline: none; }
+    #path:focus { border-color: var(--accent); background: #fff; }
+    #list { max-height: min(400px, 60vh); overflow: auto; margin-top: 6px; scrollbar-width: thin; scrollbar-color: #cbd5dc transparent; }
+    .row { display: flex; align-items: center; gap: 9px; height: 28px; padding: 0 10px; border-radius: 6px; cursor: pointer; }
+    .row:hover { background: var(--hover); }
+    .row.on { background: var(--tint); }
+    .row svg { color: var(--faint); }
+    .row.volume svg { color: var(--accent); }
+    .row em { margin-left: auto; font-style: normal; color: var(--muted); font-size: 12px; }
+    #list p { margin: 6px 10px; color: var(--muted); }
+
+    #loading { position: absolute; z-index: 2; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(340px, calc(100% - 32px)); padding: 16px 18px 12px;
+               background: #fff; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 14px 44px #15293a24; }
+    #loading .track { height: 4px; margin: 12px 0 8px; border-radius: 2px; background: #e5ebef; overflow: hidden; }
+    #loading .track div { height: 100%; width: 0; border-radius: 2px; background: var(--accent); transition: width .15s linear; }
+    #loading.unknown .track div { width: 30%; animation: slide 1.2s ease-in-out infinite; }
+    @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+    #loading .foot { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    #cancel { height: 26px; margin-right: -8px; padding: 0 10px; border-radius: 6px; color: var(--accent); font-weight: 600; }
+    #cancel:hover { background: var(--hover); }
+
+    #status { position: absolute; z-index: 4; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: 80%; padding: 8px 14px;
+              border-radius: 8px; background: #9f3329; color: #fff; overflow-wrap: anywhere; box-shadow: 0 6px 20px #15293a33; display: flex; gap: 10px; align-items: start; }
+    #status button { flex: none; margin: 1px -6px 0 0; padding: 2px; line-height: 0; }
+    #status svg { width: 13px; height: 13px; }
+  </style>
+</head>
+<body>
+  <header>
+    <button class="tool" id="open" disabled><svg viewBox="0 0 16 16"><path d="M1.8 12.5v-9c0-.5.4-.8.8-.8h3.2l1.5 1.6h4.9c.5 0 .8.4.8.8v1.4M1.8 12.5l1.9-5.4c.1-.3.4-.6.8-.6h9.1c.6 0 1 .6.8 1.1l-1.6 4.8c-.1.3-.4.6-.8.6H2.6c-.5 0-.8-.2-.8-.5z"/></svg>Open</button>
+    <button class="tool" id="overlay" disabled><svg viewBox="0 0 16 16"><path d="m8 2 6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3"/></svg>Overlay</button>
+    <div id="names"></div>
+  </header>
+  <main>
+    <div id="mount"></div>
+    <div id="empty"><svg viewBox="0 0 16 16"><path d="M8 1.5 14 4.7v6.6L8 14.5 2 11.3V4.7zM2 4.7l6 3.2 6-3.2M8 7.9v6.6"/></svg>Open a volume to start</div>
+    <form id="picker" hidden>
+      <input id="path" aria-label="Path of a volume" spellcheck="false" autocomplete="off">
+      <div id="list"></div>
+    </form>
+    <div id="loading" role="status" hidden>
+      <div class="clip" id="loading-name"></div>
+      <div class="track"><div></div></div>
+      <div class="foot"><span id="loading-done"></span><button id="cancel" type="button">Cancel</button></div>
+    </div>
+    <div id="menu" hidden></div>
+    <form id="how" autocomplete="off" hidden>
+      <div class="clip" id="how-name"></div>
+      <div id="how-note"></div>
+      <div id="how-raw">
+        <div id="how-shape" title="As in the file, slowest dimension first, like reshape() after np.fromfile()"><span>Shape in file</span>
+          <input inputmode="numeric" aria-label="First dimension"><input inputmode="numeric" aria-label="Second dimension"><input inputmode="numeric" aria-label="Third dimension"></div>
+        <label><span>Type</span><select id="how-type"><option>float32<option>float64<option>float16<option>int8<option>int16<option>int32<option>uint8<option>uint16<option>uint32</select>
+          <select id="how-bytes" aria-label="Byte order"><option value="&lt;">little-endian<option value="&gt;">big-endian</select></label>
+        <label><span>Header bytes</span><input id="how-offset" inputmode="numeric"></label>
+      </div>
+      <label title="i inline, x crossline, t time"><span>Order in file</span><select id="how-order"></select></label>
+      <div id="how-check"></div>
+      <div class="foot"><button type="button" id="how-cancel">Cancel</button><button id="how-open">Open</button></div>
+    </form>
+    <div id="status" role="alert" hidden><span id="status-text"></span><button id="status-close" aria-label="Close"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></button></div>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

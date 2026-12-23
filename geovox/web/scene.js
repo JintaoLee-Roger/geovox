@@ -1,0 +1,834 @@
+import * as THREE from './vendor/three.module.js';
+import { GeometryLayer, fetchLut } from './geometry.js';
+
+const finite = (x) => typeof x === 'number' && Number.isFinite(x);
+const between = (x, a, b) => finite(x) && x >= a && x <= b;
+const vector = (x, n = 3) => Array.isArray(x) && x.length === n && x.every(finite);
+// [min, max]; spec.open: null on a side for no limit
+function rangeOk(x, { open, min = -Infinity, max = Infinity }) {
+  if (!Array.isArray(x) || x.length !== 2) return false;
+  const given = open ? x.filter((n) => n !== null) : x;
+  return given.every((n) => finite(n) && n >= min && n <= max) && (given.length < 2 || x[0] <= x[1]);
+}
+const flag = (x) => typeof x === 'boolean';
+// colors three.js can parse: #rgb / #rrggbb, CSS names, rgb()/hsl()
+const color = (x) => typeof x === 'string' && (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(x)
+  || Object.hasOwn(THREE.Color.NAMES, x.toLowerCase())
+  || (/^(rgb|hsl)a?\(/i.test(x) && CSS.supports('color', x)));
+
+function contentBounds(context, width, height, padding) {
+  const pixels = context.getImageData(0, 0, width, height).data;
+  let left = width, top = height, right = -1, bottom = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!pixels[(y * width + x) * 4 + 3]) continue;
+      left = Math.min(left, x);
+      top = Math.min(top, y);
+      right = Math.max(right, x);
+      bottom = Math.max(bottom, y);
+    }
+  }
+  if (right < 0) throw new Error('No visible content to crop');
+  const x = Math.max(0, left - padding), y = Math.max(0, top - padding);
+  return {
+    x, y, width: Math.min(width, right + 1 + padding) - x,
+    height: Math.min(height, bottom + 1 + padding) - y,
+    touches_frame: left === 0 || right === width - 1 || top === 0 || bottom === height - 1,
+  };
+}
+
+// ------------------------------------------------------------ patch fields
+// The fields of a patch come from the server (geovox/fields.py, sent in init): types,
+// ranges and read-only fields are checked the same way on both sides. This file adds what
+// only the page knows: which layers, objects and slices it has, and what it can draw.
+const AXIS_NAMES = { x: 0, y: 1, z: 2 };
+const axisOf = (axis) => (typeof axis === 'string' ? AXIS_NAMES[axis.toLowerCase()] ?? axis : axis);
+
+function expected(spec) {
+  const { type, min, max, gt } = spec;
+  if (type === 'number') {
+    if (min !== undefined && max !== undefined) return `a number in [${min}, ${max}]`;
+    return gt !== undefined ? `a number > ${gt}` : 'a number';
+  }
+  return {
+    boolean: 'true or false', integer: 'an integer', string: 'a string', colormap: 'a colormap name',
+    color: 'a color such as "#ff8800" or "red"', axis: '0, 1, 2 or "x", "y", "z"',
+    range: `[min, max] with min <= max${spec.open ? ', null on a side for no limit' : ''}`, enum: (spec.values ?? []).map((x) => JSON.stringify(x)).join(' or '),
+    vector: `${spec.length ?? 3} numbers${max === 1 ? ' in [0, 1]' : ''}${spec.nonzero ? ', none zero' : ''}${spec.nonzero_any ? ', not all zero' : ''}`,
+  }[type] ?? type;
+}
+
+function scalar(where, spec, value) {
+  if (value === null && spec.nullable) return null;
+  const { type } = spec;
+  let ok = true;
+  if (type === 'boolean') ok = flag(value);
+  else if (type === 'number') {
+    ok = finite(value) && (spec.min === undefined || value >= spec.min)
+      && (spec.max === undefined || value <= spec.max) && (spec.gt === undefined || value > spec.gt);
+  } else if (type === 'integer') {
+    ok = Number.isInteger(value) && (spec.min === undefined || value >= spec.min) && (spec.max === undefined || value <= spec.max);
+  }
+  else if (type === 'string' || type === 'colormap') ok = typeof value === 'string' && value.length > 0;
+  else if (type === 'color') ok = color(value);
+  else if (type === 'axis') {
+    value = axisOf(value);
+    ok = [0, 1, 2].includes(value);
+  } else if (type === 'enum') ok = spec.values.includes(value);
+  else if (type === 'range') ok = rangeOk(value, spec);
+  else if (type === 'vector') {
+    ok = vector(value, spec.length ?? 3) && (!spec.nonzero || value.every((n) => n !== 0))
+      && (!spec.nonzero_any || value.some((n) => n !== 0))
+      && (spec.min === undefined || value.every((n) => n >= spec.min))
+      && (spec.max === undefined || value.every((n) => n <= spec.max));
+  }
+  if (!ok) throw new Error(`Invalid ${where}: expected ${expected(spec)}, got ${JSON.stringify(value)}`);
+  return value;
+}
+
+// A checked copy of `obj` (fields of `specs`); throws on unknown, read-only or invalid fields.
+function checkFields(where, specs, obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error(`${where} must be an object`);
+  const out = {};
+  for (const [key, value] of Object.entries(obj)) {
+    const name = where === 'patch' ? key : `${where}.${key}`;
+    const spec = specs[key];
+    if (!spec) {
+      const allowed = Object.entries(specs).filter(([, s]) => !s.readonly).map(([k]) => k);
+      throw new Error(`Unknown field ${name}; allowed: ${allowed.join(', ')}`);
+    }
+    if (spec.readonly) throw new Error(`${name} is read-only`);
+    if (spec.type === 'object') out[key] = checkFields(name, spec.fields, value);
+    else if (spec.type === 'list') {
+      if (!Array.isArray(value)) throw new Error(`${name} must be a list`);
+      out[key] = value.map((item, i) => checkFields(`${key}[${i}]`, spec.items, item));
+    } else out[key] = scalar(name, spec, value);
+  }
+  return out;
+}
+
+// whether an object supports a field limited to some kinds (spec.only)
+function supports(spec, meta) {
+  return {
+    undefined: true, points: meta.kind === 'points', lines: meta.kind === 'lines', mesh: meta.kind === 'mesh',
+    marks: meta.kind === 'points' || meta.kind === 'lines', labeled: Boolean(meta.labels?.length),
+    texture: Boolean(meta.texture),
+    values: Boolean(meta.values), plain: !meta.values && !meta.channels,
+  }[spec.only];
+}
+
+// Merge two patches (later wins), as one change notification of several input events.
+function mergePatch(a, b) {
+  const out = { ...a };
+  for (const [key, value] of Object.entries(b)) {
+    if ((key === 'camera' || key === 'interaction' || key === 'axes') && out[key]) out[key] = { ...out[key], ...value };
+    else if (key === 'slices' && out[key]) {
+      const byId = new Map(out[key].map((s) => [s.id, s]));
+      for (const s of value) byId.set(s.id, { ...byId.get(s.id), ...s });
+      out[key] = [...byId.values()];
+    } else out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * The view state of this page. Every change goes through apply() (panel, embed and
+ * control commands, comparison linking) or is reported by the viewer's own input
+ * handling (keyboard, pointer); each one bumps `revision` and notifies subscribers
+ * with {revision, source, origin, patch}.
+ */
+// the patch minus the entries missing='skip' left out
+function withoutSkipped(patch, skipped) {
+  const out = { ...patch };
+  if (skipped.has('colorbar')) delete out.colorbar;
+  if (skipped.has('volume')) delete out.volume;
+  for (const key of ['slices', 'layers', 'objects']) {
+    if (!out[key]) continue;
+    out[key] = out[key].filter((item) => !skipped.has(item)).map((item) => (key === 'objects' && item.layers
+      ? { ...item, layers: item.layers.filter((entry) => !skipped.has(entry)) } : item));
+    if (!out[key].length) delete out[key];
+  }
+  return out;
+}
+
+export class SceneState {
+  constructor(viewer, init, onChange, onSelect, onPick) {
+    this.viewer = viewer;
+    this.fields = init.patch_fields;  // the patch fields, as the server defines them
+    this.id = init.view_id;
+    this.pane = init.pane;
+    this.compression = init.compression ?? 'auto';
+    this.axes = init.coordinates;
+    this.objects = new Map(init.geometry.map((meta) => [
+      meta.id, new GeometryLayer(meta, viewer.geometryGroup, viewer.meshLight, this.pane),
+    ]));
+    this.pendingGeometry = new Map();
+    this.onChange = onChange;     // the panel: something it shows may have changed
+    this.onSelect = onSelect;
+    this.selection = null;
+    this.started = false;
+    this.revision = 0;
+    this.serverRevision = 0;      // the dataset revision this page shows (set by the app)
+    this.failedPushes = [];       // dataset changes this page could not show: [{revision, error}]
+    this.loadingData = 0;         // data loads in progress besides slices and objects (previews)
+    this.listeners = new Set();
+    this.pendingReport = null;    // input events of this frame, reported together
+    this.applying = false;
+    this.linked = null;           // set by the comparison page
+    this.setLinked = () => {};    // provided by the app inside a comparison page
+    // the one colorbar shown in the page: { kind: 'layer' | 'object', name } or null
+    try {
+      const wanted = init.view.colorbar === undefined ? 'auto' : init.view.colorbar;
+      // 'auto': the base volume, none when it is RGB(A); without a volume the first object
+      // colored by values
+      const first = viewer.layers.length ? { kind: 'layer', name: viewer.layers[0].name }
+        : this.colorbarOptions().map(({ kind, name }) => ({ kind, name }))
+          .find(({ name }) => this.objects.get(name).meta.visible) ?? null;
+      this.colorbar = wanted !== 'auto' ? this.resolveColorbar(wanted)
+        : viewer.layers[0]?.encoding === 'rgba' ? null : first;
+    } catch (error) {
+      console.warn(error.message);
+      this.colorbar = null;
+    }
+    viewer.onSelect = (x, y, modifiers) => {
+      const hit = this.pick(x, y);
+      if (hit) onPick?.(hit, modifiers);
+    };
+    // the viewer's own input: camera moves, slice moves, keyboard toggles
+    viewer.controls.onChange = () => {
+      const camera = viewer.getCameraState();
+      this.report({ camera });
+      if (!this.applying) this.onCameraMove?.(camera);  // at once, not per frame as reports are
+    };
+    viewer.onSliceMove = (slot, index) => this.report({ slices: [{ id: viewer.sliceIds[slot], index }] });
+    viewer.onModeChange = () => {
+      this.onChange();
+      this.report({ interaction: { drag_mode: viewer.dragMode, selected_axis: viewer.selectedAxis } });
+    };
+  }
+
+  // Candidates: every volume layer (by name), and objects colored by values (by id).
+  colorbarOptions() {
+    return [
+      ...this.viewer.layers.filter((l) => l.encoding !== 'rgba')  // RGB(A) volumes have no colormap
+        .map((l) => ({ kind: 'layer', name: l.name, label: l.name })),
+      ...[...this.objects.values()].filter((o) => o.meta.values)
+        .map((o) => ({ kind: 'object', name: o.meta.id, label: `${o.meta.name} (${o.meta.kind})` })),
+    ];
+  }
+
+  // null / 'none' -> no colorbar; a volume layer name; a value-colored object id.
+  resolveColorbar(value) {
+    if (value === null || value === 'none') return null;
+    const found = this.colorbarOptions().find((o) => o.name === value);
+    if (found) return { kind: found.kind, name: found.name };
+    const names = this.colorbarOptions().map((o) => o.name);
+    throw new Error(`Unknown colorbar ${JSON.stringify(value)}; use null or one of ${names.join(', ')}`);
+  }
+
+  get meshLayers() {
+    return [...this.objects.values()].filter((layer) => layer.meta.kind === 'mesh');
+  }
+
+  // the panel's "All meshes" toggles: true / false when every mesh agrees, else null
+  meshOption(key) {
+    const layers = this.meshLayers;
+    const value = layers[0]?.meta[key];
+    return layers.every((layer) => layer.meta[key] === value) ? value : null;
+  }
+
+  /** Subscribe to change notifications; returns an unsubscribe function. */
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  _emit(source, origin, patch) {
+    const change = { revision: ++this.revision, source, origin: origin ?? null, patch };
+    for (const listener of this.listeners) {
+      try {
+        listener(change);
+      } catch (error) {
+        console.error(error);
+      }
+    }
+    return change;
+  }
+
+  // A change made by the viewer's input handling, merged per animation frame.
+  report(patch) {
+    if (this.applying) return;  // apply() notifies its own changes
+    const source = this.viewer.inputSource ?? 'pointer';
+    if (this.pendingReport && this.pendingReport.source !== source) this._flushReport();
+    this.pendingReport = { source, patch: mergePatch(this.pendingReport?.patch ?? {}, patch) };
+    this.pendingFrame ??= requestAnimationFrame(() => this._flushReport());
+  }
+
+  _flushReport() {
+    if (this.pendingFrame) cancelAnimationFrame(this.pendingFrame);
+    this.pendingFrame = null;
+    const pending = this.pendingReport;
+    this.pendingReport = null;
+    if (!pending) return;
+    const scales = pending.patch.camera?.axis_scales;
+    const rescaled = scales && String(scales) !== String(this.reportedScales);
+    if (scales) this.reportedScales = scales;
+    if (pending.patch.slices || pending.patch.interaction || rescaled) this.onChange(pending.patch);
+    this._emit(pending.source, null, pending.patch);
+  }
+
+  async start() {
+    this.started = true;
+    for (const layer of this.objects.values()) {
+      if (layer.meta.visible) await this.load(layer);
+    }
+    this.viewer.fitObjects();
+  }
+
+  async load(layer) {
+    const loading = layer.load();
+    this.onChange();
+    await loading;
+    this.viewer.dirty = true;
+    this.onChange();
+  }
+
+  async upsertGeometry(meta, explicit) {
+    const { id } = meta;
+    this.pendingGeometry.get(id)?.remove();
+    const previous = this.objects.get(id);
+    const source = previous?.meta;
+    if (source) {
+      const keys = ['name', 'opacity', 'visible'];
+      if (source.kind === meta.kind) {
+        keys.push(...{ mesh: ['lighting', 'dynamic_light', 'wireframe', 'edges', 'edge_color'], points: ['size', 'units', 'edl'], lines: ['width', 'units'] }[meta.kind]);
+        if (source.labels?.length && meta.labels?.length) keys.push('show_labels');
+      }
+      if (source.values && meta.values) keys.push('cmap', 'clim');
+      if (!source.values && !meta.values && !source.channels && !meta.channels) keys.push('color');
+      for (const key of keys) {
+        if (!explicit.includes(key)) meta[key] = source[key];
+      }
+    }
+    const v = this.viewer;
+    const next = new GeometryLayer(meta, v.geometryGroup, v.meshLight, this.pane);
+    this.pendingGeometry.set(id, next);
+    // Keep the old object visible until its replacement has been loaded.
+    if (next.meta.visible) await next.load();
+    if (this.pendingGeometry.get(id) !== next) return;
+    this.pendingGeometry.delete(id);
+    if (next.error && previous) {
+      previous.error = next.error;
+    } else {
+      previous?.remove();
+      this.objects.set(id, next);
+      if (this.selection?.id === id) {
+        this.selection = null;
+        this.onSelect(null);
+      }
+    }
+    if (this.started && !this.pendingGeometry.size) v.fitObjects();  // when a fit waits for them
+    v.dirty = true;
+  }
+
+  // update_arrays: patch the loaded object; one not loaded (or loading) reads the new version.
+  async updateArrays(meta, parts) {
+    const layer = this.objects.get(meta.id);
+    if (layer?.object && !this.pendingGeometry.has(meta.id)) {
+      await layer.updateArrays(meta, parts);
+      this.viewer.dirty = true;
+    } else {
+      await this.upsertGeometry(meta, []);
+    }
+  }
+
+  meshLayerTarget(id) {
+    return this.pendingGeometry.get(id) ?? this.objects.get(id);
+  }
+
+  async setMeshLayer(id, meta, explicit) {
+    await this.meshLayerTarget(id)?.setLayer(meta, explicit);
+    this.viewer.dirty = true;
+  }
+
+  removeMeshLayer(id, name) {
+    this.meshLayerTarget(id)?.removeLayer(name);
+    this.viewer.dirty = true;
+  }
+
+  removeGeometry(id) {
+    this.pendingGeometry.get(id)?.remove();
+    this.pendingGeometry.delete(id);
+    this.objects.get(id)?.remove();
+    this.objects.delete(id);
+    if (this.selection?.id === id) {
+      this.selection = null;
+      this.onSelect(null);
+    }
+    this.viewer.dirty = true;
+  }
+
+  coordinates(position, from = 'index', to = 'coordinate') {
+    if (!vector(position)) throw new Error('Position must contain three finite numbers');
+    const group = this.viewer.group;
+    const scale = group.scale.toArray();
+    const index = this.axes.map(({ origin, step }, i) => {
+      if (from === 'index') return position[i];
+      if (from === 'coordinate') return (position[i] - origin) / step;
+      if (from === 'world') return position[i] / scale[i];
+      throw new Error('Unknown source coordinate space');
+    });
+    if (to === 'index') return index;
+    if (to === 'coordinate') return this.axes.map(({ origin, step }, i) => origin + index[i] * step);
+    if (to === 'world') return index.map((x, i) => x * scale[i]);
+    throw new Error('Unknown target coordinate space');
+  }
+
+  // A dataset change (push) this page could not show; the page stays behind until reloaded.
+  pushFailed(revision, error) {
+    console.error(error);
+    this.failedPushes.push({ revision, error: error.message ?? String(error) });
+  }
+
+  // Visible objects whose data failed to load: [{name, error}].
+  failed() {
+    return [...this.objects.values()].filter((l) => l.meta.visible && l.error)
+      .map((l) => ({ name: l.meta.name ?? l.meta.id, error: String(l.error) }));
+  }
+
+  // What is still loading: slices not at the requested resolution, objects, other data.
+  pending() {
+    const v = this.viewer;
+    const slices = v.pos.filter((_, slot) => v.sliceLoading(slot)).length;
+    const objects = [...this.objects.values()].filter((l) => l.updating || (l.meta.visible && !l.object && !l.error)).length
+      + this.pendingGeometry.size;
+    const data = this.loadingData + (v.regionTimer ? 1 : 0) + v.layers.filter((_, k) => !v.preview[k]).length;
+    return { slices, objects, data, total: slices + objects + data };
+  }
+
+  /**
+   * Wait until this page shows the dataset revision `revision` (default: the one it knows)
+   * and nothing is loading. Returns {revision, pending}; throws after `timeout` seconds,
+   * or once everything else is loaded and a visible object failed to load (names it).
+   */
+  async waitReady({ revision = 0, timeout = 30 } = {}) {
+    if (!Number.isInteger(revision) || !between(timeout, 0.01, 600)) {
+      throw new Error('waitReady takes {revision: integer, timeout: seconds in (0, 600]}');
+    }
+    const deadline = performance.now() + timeout * 1000;
+    for (;;) {
+      const pending = this.pending();
+      if (this.serverRevision >= revision && !pending.total) {
+        const failed = this.failed();
+        if (failed.length) {
+          throw new Error('Objects failed to load: ' + failed.map((f) => `${f.name} (${f.error})`).join(', '));
+        }
+        if (this.failedPushes.length) {
+          throw new Error('Dataset changes not shown on this page: '
+            + this.failedPushes.map((f) => `revision ${f.revision} (${f.error})`).join(', ') + '; reload the page');
+        }
+        return { revision: this.serverRevision, pending };
+      }
+      if (performance.now() > deadline) {
+        throw new Error(`Page not ready after ${timeout} s: revision ${this.serverRevision} of ${revision}, `
+          + `loading ${pending.slices} slices, ${pending.objects} objects, ${pending.data} other`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  state() {
+    const v = this.viewer;
+    return {
+      revision: this.revision,
+      info: { view_id: this.id, pane: this.pane, shape: v.shape, axes: this.axes, compression: this.compression,
+        server_revision: this.serverRevision },
+      title: document.title,
+      camera: v.getCameraState(),
+      interaction: {
+        intersection_lines: v.shared.uShowLines.value,
+        line_color: '#' + v.shared.uLineColor.value.getHexString(),
+        line_width: v.shared.uLineWidth.value,
+        drag_mode: v.dragMode,
+        full_res_drag: v.fullResDrag,
+        edl_strength: v.edlStrength,
+        selected_axis: v.selectedAxis,
+        probe: v.probeEnabled,
+        pick: v.showPick,
+      },
+      axes: v.axes.state(),
+      clip: v.clipState(),
+      volume: { ...v.volumeRender },
+      slices: v.pos.map((index, slot) => {
+        const axis = v.sliceAxes[slot];
+        const visible = v.meshes[slot].visible;
+        const shown = v.full[slot].index === index;
+        return {
+          id: v.sliceIds[slot], axis, index, coordinate: this.axes[axis].origin + index * this.axes[axis].step, visible,
+          factor: shown ? v.full[slot].factor : v.stride,
+          quality: shown && !v._needsRequest(slot) && !v.staging[slot] ? 'requested' : 'preview',
+        };
+      }),
+      layers: v.layers.map(({ name, visible, cmap, clim, alpha, interp, excpt, range, encoding, overlay, classes }) =>
+        ({ name, kind: encoding === 'rgba' ? 'rgba' : overlay ? 'mask' : 'volume', visible, cmap, clim, range,
+          encoding, alpha, interp, excpt, classes })),
+      colorbar: this.colorbar?.name ?? null,
+      objects: [...this.objects.values()].map(({ meta: { labels, label_anchors, ...meta }, object, loading, error }) => ({
+        ...meta, ...(labels ? { labels: labels.length } : {}), loaded: !!object, loading: !!loading, error,
+      })),
+      linked: this.linked,  // null outside a comparison page
+      selection: this.selection,
+      pending: this.pending(),
+    };
+  }
+
+  // This page's own view as a patch: what a reloaded tab restores.
+  localPatch() {
+    const st = this.state();
+    return {
+      camera: st.camera,
+      interaction: st.interaction,
+      axes: st.axes,
+      clip: st.clip,
+      volume: st.volume,
+      slices: st.slices.map(({ id, index, visible }) => ({ id, index, visible })),
+      layers: st.layers.map(({ name, visible, cmap, clim, alpha, interp, excpt, encoding }) => (
+        encoding === 'rgba' ? { name, visible, alpha, interp }
+          : { name, visible, ...(typeof cmap === 'string' ? { cmap } : {}), clim, alpha, interp, excpt })),
+      objects: st.objects.map((o) => {
+        const item = { id: o.id, visible: o.visible, opacity: o.opacity };
+        if (o.kind === 'points') Object.assign(item, { size: o.size, edl: o.edl });
+        if (o.kind === 'lines') item.width = o.width;
+        if (o.kind !== 'mesh') item.units = o.units;
+        if (o.labels) item.show_labels = o.show_labels;
+        if (o.kind === 'mesh') {
+          Object.assign(item, { lighting: o.lighting, dynamic_light: o.dynamic_light, wireframe: o.wireframe,
+            edges: o.edges, edge_color: o.edge_color });
+          if (o.texture) item.interp = o.texture.interp;
+        }
+        if (o.values) Object.assign(item, { cmap: o.cmap, clim: o.clim });
+        else if (!o.channels && o.color) item.color = o.color;
+        if (o.layers?.length) item.layers = o.layers.map(({ name, visible, alpha, cmap, clim }) => ({ name, visible, alpha, cmap, clim }));
+        return item;
+      }),
+      colorbar: st.colorbar,
+    };
+  }
+
+  /**
+   * Apply a patch (the shape of state(), only what changes). Everything is checked first:
+   * an invalid patch changes nothing and throws. missing: 'error' | 'skip' (layers, objects
+   * or slices not on this page are skipped and listed). source: who asked (panel, command,
+   * link, system); origin: echoed in the change notification. Returns {revision, skipped}.
+   */
+  async apply(patch = {}, { source = 'command', origin = null, missing = 'error', settle = 0 } = {}) {
+    if (!['error', 'skip'].includes(missing)) throw new Error("missing must be 'error' or 'skip'");
+    patch = checkFields('patch', this.fields, patch);  // a checked copy
+    const skipped = [];
+    const skippedItems = new Set();  // patch entries left out of the change notification
+    const absent = (text, item) => {
+      if (missing === 'skip') {
+        skipped.push(text);
+        skippedItems.add(item);
+        return true;
+      }
+      return false;
+    };
+    const { camera = {}, interaction = {}, slices = [], layers = [], objects = [], linked } = patch;
+    const v = this.viewer;
+    let colorbar;
+    if ('colorbar' in patch) {
+      try {
+        colorbar = this.resolveColorbar(patch.colorbar);
+      } catch (error) {
+        if (!absent(`colorbar ${JSON.stringify(patch.colorbar)}`, 'colorbar')) throw error;
+      }
+    }
+    let volume = patch.volume;
+    if (volume?.layer != null && !v.layers.some((l) => l.name === volume.layer && l.encoding !== 'rgba')) {
+      if (!absent(`volume layer ${JSON.stringify(volume.layer)}`, 'volume')) {
+        throw new Error(`Unknown volume layer ${JSON.stringify(volume.layer)}; use one of `
+          + v.layers.filter((l) => l.encoding !== 'rgba').map((l) => l.name).join(', '));
+      }
+      volume = undefined;
+    }
+    if (linked !== undefined && this.linked === null) throw new Error('linked: this view is not in a comparison page');
+    const sliceList = () => v.sliceIds.map((id, slot) => `${id} (axis ${'xyz'[v.sliceAxes[slot]]})`).join(', ');
+    const sliceChanges = slices.map((item) => {
+      const { axis, id, ...change } = item;
+      if (id === undefined && axis === undefined) throw new Error('A slice needs an id (or an axis)');
+      const slot = id === undefined ? v.sliceAxes.indexOf(axis) : v.sliceIds.indexOf(id);
+      if (slot < 0 || (axis !== undefined && axis !== v.sliceAxes[slot])) {
+        if (absent(`slice ${JSON.stringify(id ?? axis)}`, item)) return null;
+        throw new Error(`Unknown slice ${JSON.stringify(id ?? axis)}; slices are ${sliceList()}`);
+      }
+      const n = v.shape[v.sliceAxes[slot]] - 1;
+      const { origin: o, step } = this.axes[v.sliceAxes[slot]];
+      let { index } = change;
+      if (change.coordinate !== undefined) {
+        if (index !== undefined) throw new Error('Give a slice index or a coordinate, not both');
+        index = Math.round((change.coordinate - o) / step);
+      }
+      if (index !== undefined && !between(index, 0, n)) {
+        throw new Error(`Invalid slice ${v.sliceIds[slot]}: index must be in [0, ${n}] `
+          + `(coordinate ${o} to ${o + n * step}), got ${index}`);
+      }
+      return { id: v.sliceIds[slot], visible: change.visible, index };
+    }).filter(Boolean);
+    const layerNames = () => v.layers.map((l) => l.name).join(', ');
+    const volumeChanges = (await Promise.all(layers.map(async (item) => {
+      const { name, ...change } = item;
+      if (name === undefined) throw new Error(`Volume layers are referenced by name; layers are ${layerNames()}`);
+      const slot = v.layers.findIndex((l) => l.name === name);
+      if (slot < 0) {
+        if (absent(`layer ${JSON.stringify(name)}`, item)) return null;
+        throw new Error(`Unknown layer ${JSON.stringify(name)}; layers are ${layerNames()}`);
+      }
+      const bad = v.layers[slot].encoding === 'rgba' ? ['cmap', 'clim', 'excpt'].filter((k) => k in change) : [];
+      if (bad.length) throw new Error(`Layer ${name} is RGB(A): ${bad.join(', ')} do not apply`);
+      // the slot is found again when applying: a layer may be removed while colormaps load
+      const { uid } = v.layers[slot];
+      return { uid, name, patch: change, lut: change.cmap === undefined ? null : await fetchLut(change.cmap) };
+    }))).filter(Boolean);
+    const objectFields = this.fields.objects.items;
+    const geometryChanges = (await Promise.all(objects.map(async (item) => {
+      const { id, ...change } = item;
+      const layer = this.objects.get(id);
+      if (!layer) {
+        if (absent(`object ${JSON.stringify(id)}`, item)) return null;
+        throw new Error(`Unknown object ${JSON.stringify(id)}; objects are ${[...this.objects.keys()].join(', ') || 'none'}`);
+      }
+      for (const key of Object.keys(change)) {
+        if (!supports(objectFields[key], layer.meta)) {
+          throw new Error(`object ${id}.${key} is not supported by this ${layer.meta.kind}`
+            + (layer.meta.values ? ' (colored by values)' : ''));
+        }
+      }
+      const meshLayers = (await Promise.all((change.layers ?? []).map(async (entry) => {
+        const { name, ...style } = entry;
+        const names = (layer.meta.layers ?? []).map((m) => m.name);
+        if (!names.includes(name)) {
+          if (absent(`layer ${JSON.stringify(name)} of object ${id}`, entry)) return null;
+          throw new Error(`Unknown layer ${JSON.stringify(name)} of object ${id}; layers are ${names.join(', ') || 'none'}`);
+        }
+        return { style: { name, ...style }, lut: style.cmap === undefined ? null : await fetchLut(style.cmap) };
+      }))).filter(Boolean);
+      const style = { ...change };
+      delete style.layers;
+      const remap = style.cmap !== undefined || style.clim !== undefined;
+      return { layer, patch: style, meshLayers, lut: remap ? await fetchLut(style.cmap ?? layer.meta.cmap) : null };
+    }))).filter(Boolean);
+
+    // everything is valid: apply (slots again: layers or slices may have gone while colormaps loaded)
+    const gone = [
+      ...volumeChanges.filter((c) => !v.layers.some((l) => l.uid === c.uid)).map((c) => `layer ${c.name}`),
+      ...sliceChanges.filter((c) => !v.sliceIds.includes(c.id)).map((c) => `slice ${c.id}`),
+      ...geometryChanges.filter((c) => this.objects.get(c.layer.meta.id) !== c.layer).map((c) => `object ${c.layer.meta.id}`),
+    ];
+    if (gone.length) throw new Error(`Removed while the change was prepared: ${gone.join(', ')}`);
+    this.applying = true;
+    try {
+      if (patch.title !== undefined) document.title = patch.title;
+      if (linked !== undefined) this.setLinked(linked);
+      if (colorbar !== undefined) this.colorbar = colorbar;
+      if (Object.keys(camera).length) v.setCameraState(camera, false);
+      if (patch.axes) v.axes.set(patch.axes);
+      if (patch.clip) v.setClip(patch.clip);
+      if (volume) v.setVolumeRender(volume);
+      if (interaction.intersection_lines !== undefined) v.setLines(interaction.intersection_lines);
+      if (interaction.line_color !== undefined) v.shared.uLineColor.value.set(interaction.line_color);
+      if (interaction.line_width !== undefined) v.shared.uLineWidth.value = interaction.line_width;
+      if (interaction.full_res_drag !== undefined) v.setFullResDrag(interaction.full_res_drag);
+      if (interaction.edl_strength !== undefined) {
+        v.edlStrength = interaction.edl_strength;
+        v.dirty = true;
+      }
+      if (interaction.probe !== undefined) v.setProbe(interaction.probe);
+      if (interaction.pick !== undefined) v.showPick = interaction.pick;
+      if (interaction.drag_mode !== undefined) {
+        v.dragMode = interaction.drag_mode;
+        v.onModeChange();
+      }
+      if (interaction.selected_axis !== undefined) v._selectAxis(interaction.selected_axis);
+      for (const { id, index, visible } of sliceChanges) {
+        const slot = v.sliceIds.indexOf(id);
+        if (index !== undefined) v.setPos(slot, index, settle, false);
+        if (visible !== undefined) v.setSliceVisible(slot, visible);
+      }
+      for (const { uid, patch: change, lut } of volumeChanges) {
+        const slot = v.layers.findIndex((l) => l.uid === uid);
+        if (lut) {
+          v.setLut(slot, lut);
+          v.layers[slot].cmap = change.cmap;
+        }
+        if (change.clim) v.setClim(slot, ...change.clim);
+        if (change.visible !== undefined) v.setLayerVisible(slot, change.visible);
+        if (change.alpha !== undefined) v.setAlpha(slot, change.alpha);
+        if (change.interp) v.setInterp(slot, change.interp);
+        if (change.excpt !== undefined) v.setExcpt(slot, change.excpt === 'min');
+      }
+      for (const { layer, patch: { unload, ...style }, meshLayers, lut } of geometryChanges) {
+        for (const item of meshLayers) layer.styleLayer(item.style, item.lut);
+        if (unload) {
+          layer.remove();
+          style.visible = false;
+        }
+        layer.style(style, lut);
+        if (!layer.meta.visible && this.selection?.id === layer.meta.id) {
+          this.selection = null;
+          this.onSelect(null);
+        }
+        if (this.started && layer.meta.visible && !layer.object && !layer.loading) this.load(layer);
+      }
+      if (camera.distance === null) {  // last: the other changes decide what has to fit
+        v.fitView(camera.center !== undefined, this.objects.size > 0);
+        if (this.started && !this.pendingGeometry.size) v.fitObjects();
+      }
+    } finally {
+      this.applying = false;
+    }
+    v.dirty = true;
+    const applied = skippedItems.size ? withoutSkipped(patch, skippedItems) : patch;
+    if (!Object.keys(applied).length) return { revision: this.revision, skipped };  // nothing here
+    this.onChange(applied, source);
+    const { revision } = this._emit(source, origin, applied);
+    return { revision, skipped };
+  }
+
+  pick(x, y) {
+    if (!between(x, 0, 1) || !between(y, 0, 1)) throw new Error('Viewport coordinates must be in [0, 1]');
+    const v = this.viewer;
+    const objects = [...v.meshes, ...[...this.objects.values()].map((layer) => layer.object)]
+      .filter((object) => object?.visible && object.material.opacity > 0);
+    const hit = v.pickAt(x, y, objects);
+    let result = null;
+    if (hit) {
+      const { axis, slot, geometryId } = hit.object.userData;
+      const layer = this.objects.get(geometryId);
+      const point = layer?.meta.kind === 'points'
+        ? hit.object.localToWorld(new THREE.Vector3().fromBufferAttribute(hit.object.geometry.attributes.position, hit.index))
+        : hit.point;
+      const index = v.group.worldToLocal(point.clone()).toArray();
+      result = {
+        id: geometryId ?? v.sliceIds[slot], kind: layer?.meta.kind ?? 'slice',
+        index, coordinate: this.coordinates(index), world: point.toArray(),
+        ...(layer?.meta.kind === 'points' || layer?.meta.kind === 'lines'
+          ? { point: hit.index, value: Number.isFinite(layer.values?.[hit.index]) ? layer.values[hit.index] : null,
+              attributes: layer.pickPoint(hit.index) }
+          : layer ? { face: hit.faceIndex, ...(layer.textureValues ? { value: layer.textureValue(hit.uv) } : {}) }
+            : (() => {
+              const probe = v._probe(hit);
+              // displayed values; the control server replaces them with exact source values
+              return { axis, sample: probe.idx, values: Object.fromEntries(probe.values.map((p) =>
+                [p.name, Number.isFinite(p.value) ? p.value : null])),
+              values_quality: Object.fromEntries(probe.values.map((p) => [p.name, p.quality])) };
+            })()),
+      };
+    }
+    this.selection = result;
+    this.onSelect(result);
+    return result;
+  }
+
+  async capture({ wait_for_detail = false, max_size = 1024, format = 'jpeg',
+                  transparent = false, trim = false, padding = 12 } = {}) {
+    if (!Number.isInteger(max_size) || !between(max_size, 64, 4096)) throw new Error('max_size must be 64–4096');
+    if (!['jpeg', 'png'].includes(format)) throw new Error('format must be jpeg or png');
+    if (transparent && format !== 'png') throw new Error('Transparent backgrounds require PNG');
+    if (!Number.isInteger(padding) || !between(padding, 0, 256)) throw new Error('padding must be 0–256');
+    const v = this.viewer;
+    if (wait_for_detail) {
+      await this.waitReady({ timeout: 10 }).catch((error) => {
+        if (!error.message.startsWith('Page not ready')) throw error;  // else capture what is there
+      });
+    }
+    if (this.failedPushes.length) {
+      throw new Error('Dataset changes not shown on this page: '
+        + this.failedPushes.map((f) => `revision ${f.revision} (${f.error})`).join(', ') + '; reload the page');
+    }
+    const failed = this.failed();
+    if (failed.length) {  // an image without them would look complete
+      throw new Error('Objects failed to load: ' + failed.map((f) => `${f.name} (${f.error})`).join(', ')
+        + '; hide or remove them to capture without them');
+    }
+    const state = this.state();
+    const ready = !state.pending.total && !this.failed().length;
+    const source = document.createElement('canvas');
+    const scale = Math.min(1, max_size / Math.max(v.canvas.width, v.canvas.height));
+    const width = source.width = Math.max(1, Math.round(v.canvas.width * scale));
+    const height = source.height = Math.max(1, Math.round(v.canvas.height * scale));
+    const context = source.getContext('2d', { willReadFrequently: trim });
+    const clearAlpha = v.renderer.getClearAlpha();
+    try {
+      if (transparent || trim) v.renderer.setClearAlpha(0);
+      v.render();
+      context.drawImage(v.canvas, 0, 0, width, height);
+      v.axes.drawTo(context, v.canvas.clientWidth, v.canvas.clientHeight, width / v.canvas.clientWidth,
+        { transparent });
+      v.axes.drawLabels(context, v.canvas.clientWidth, v.canvas.clientHeight, width / v.canvas.clientWidth,
+        { transparent });
+    } finally {
+      v.renderer.setClearAlpha(clearAlpha);
+      v.dirty = true;
+    }
+    const crop = trim ? contentBounds(context, width, height, padding) : null;
+    let dest = source;
+    if (crop) {
+      dest = document.createElement('canvas');
+      dest.width = crop.width;
+      dest.height = crop.height;
+      const output = dest.getContext('2d');
+      if (!transparent) {
+        output.fillStyle = '#' + v.renderer.getClearColor(new THREE.Color()).getHexString();
+        output.fillRect(0, 0, dest.width, dest.height);
+      }
+      output.drawImage(source, crop.x, crop.y, crop.width, crop.height, 0, 0, dest.width, dest.height);
+    }
+    return {
+      image: dest.toDataURL('image/' + format, 0.85), format, width: dest.width,
+      height: dest.height, transparent, crop, ready, state,
+    };
+  }
+
+  // Requests of the embed bridge, the comparison page and the server (for one page).
+  // Arguments are checked strictly: a wrong shape is an error, never a silent no-op.
+  command(action, args = {}) {
+    const take = (allowed, hint) => {
+      if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error(`${action}: arguments must be an object`);
+      const extra = Object.keys(args).filter((key) => !allowed.includes(key));
+      if (extra.length) throw new Error(`${action}: unknown argument ${extra.join(', ')}; ${hint}`);
+      return args;
+    };
+    switch (action) {
+      case 'get_state':
+        take([], 'getState() takes no arguments');
+        return this.state();
+      case 'update_scene': {
+        const { patch, missing = 'error', origin = null, source = 'command' } = take(
+          ['patch', 'missing', 'origin', 'source'], 'use updateScene(patch, {missing, origin})');
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+          throw new Error('update_scene needs {patch: {...}}: use updateScene(patch, {missing, origin})');
+        }
+        if (!['command', 'link'].includes(source)) throw new Error('source must be command or link');
+        return this.apply(patch, { source, origin, missing, settle: source === 'link' ? 150 : 0 });
+      }
+      case 'wait_ready': {
+        const { revision = 0, timeout = 30 } = take(['revision', 'timeout'], 'use waitReady({timeout})');
+        return this.waitReady({ revision, timeout });
+      }
+      case 'convert_coordinates': {
+        const { position, from = 'index', to = 'coordinate' } = take(['position', 'from', 'to'],
+          'use convertCoordinates(position, {from, to})');
+        return this.coordinates(position, from, to);
+      }
+      case 'pick': {
+        const { x, y } = take(['x', 'y'], 'pick takes {x, y} in [0, 1]');
+        return this.pick(x, y);
+      }
+      case 'capture':
+        return this.capture(take(['wait_for_detail', 'max_size', 'format', 'transparent', 'trim', 'padding'],
+          'use capture({max_size, format, transparent, trim, padding})'));
+      default: throw new Error('Unknown command: ' + action);
+    }
+  }
+}

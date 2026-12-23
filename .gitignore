@@ -1,0 +1,28 @@
+# Only the package, the examples and the docs are tracked.
+/*
+!/.gitignore
+!/geovox/
+!/examples/
+!/docs/
+!/.readthedocs.yaml
+!/pyproject.toml
+!/README.md
+!/LICENSE
+!/FEATURES.md
+!/FEATURES.zh.md
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.png
+*.jpg
+*.jpeg
+*.npy
+*.zarr/
+logs/
+out/
+/docs/_build/
+# needs data that is not part of the repository
+/examples/gallery.py
+# pictures, exported scenes and data are kept in another repository
+/docs/_static/

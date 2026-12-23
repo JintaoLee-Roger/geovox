@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>geovox</title>
+  <style>
+    :root { --surface: #fff; --ink: #20272d; --muted: #58636e; --border: #dce2e7; --accent: #285d82; }
+    html, body { margin: 0; height: 100%; overflow: hidden; font: 13px/1.4 system-ui, sans-serif; color: var(--ink); }
+    #canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+    [hidden] { display: none !important; }
+    button, input, select { font: inherit; }
+    button, summary { cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #settings-toggle, #comparison-links { position: absolute; top: 12px; z-index: 1; }
+    #settings-toggle { right: 12px; }
+    #comparison-links { left: 12px; display: flex; gap: 6px; }
+    .button { min-height: 32px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 5px;
+              background: var(--surface); color: var(--ink); font: inherit; text-decoration: none; }
+    .button:hover { background: #f0f4f7; }
+    #panel { position: absolute; top: 12px; right: 12px; display: flex; flex-direction: column;
+             width: min(292px, calc(100% - 24px)); max-height: calc(100% - 24px);
+             background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+             box-shadow: 0 4px 18px #1e29331a; z-index: 2; }
+    #panel-header { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+                    border-bottom: 1px solid var(--border); padding: 6px 10px; }
+    #panel-header h1 { margin: 0; font-size: 14px; }
+    .pane-overlay #panel { top: 44px; max-height: calc(100% - 56px); }
+    #panel-content { overflow: auto; overscroll-behavior: contain; }
+    .section + .section { border-top: 1px solid var(--border); }
+    .section > summary { padding: 9px 12px; font-weight: 600; }
+    .section > summary:hover { background: #f5f7f8; }
+    .section-content { padding: 0 12px 10px; }
+    .muted { color: var(--muted); }
+    .head { font-weight: 600; overflow-wrap: anywhere; }
+    .row { display: flex; align-items: center; gap: 7px; margin: 5px 0; min-height: 23px; }
+    .layer + .layer { border-top: 1px solid var(--border); margin-top: 9px; padding-top: 8px; }
+    .lbl { flex: 0 0 38px; color: var(--muted); }
+    .axis-name { flex-basis: 60px; overflow: hidden; text-overflow: ellipsis; }
+    .lbl.sel { color: #d97706; font-weight: 700; }
+    .drag { cursor: ew-resize; text-decoration: underline dotted; user-select: none; }
+    input[type=number] { width: 76px; min-width: 0; }
+    input[type=range], select { flex: 1; min-width: 0; }
+    #notice, #readout { position: absolute; left: 12px; max-width: calc(100% - 24px); border-radius: 5px;
+                        border: 1px solid var(--border); background: var(--surface); padding: 5px 8px; }
+    #notice { bottom: 12px; }
+    #readout { top: auto; bottom: 12px; pointer-events: none; font-variant-numeric: tabular-nums; }
+    #notice:not([hidden]) + #readout { bottom: 48px; }
+    #readout:empty, #readout span:empty { display: none; }
+    #colorbar { position: absolute; right: 24px; pointer-events: none; }
+    .pane-overlay:not(.swipe-right) #colorbar { display: none; }  /* grid view: no colorbar */
+    body:has(#panel:not([hidden])) #colorbar { right: calc(min(292px, 100% - 24px) + 36px); }
+    /* narrow window: beside the open panel the colorbar would cover the scene */
+    @media (max-width: 1100px) { body:has(#panel:not([hidden])) #colorbar { display: none; } }
+    #loading { position: absolute; right: 12px; bottom: 12px; max-width: calc(100% - 24px); border-radius: 5px;
+               border: 1px solid var(--border); background: var(--surface); padding: 5px 8px;
+               pointer-events: none; font-variant-numeric: tabular-nums; color: var(--muted); }
+    #loading progress { width: 120px; height: 8px; vertical-align: middle; margin-left: 6px; }
+    #readout span + span:not(:empty) { margin-left: 6px; }
+    /* swipe view: the pane shows only its left or right part, so its boxes go to that side */
+    .swipe-left #panel { left: 12px; right: auto; }
+    .swipe-left #loading { left: 12px; right: auto; bottom: 48px; }
+    .swipe-right :is(#notice, #readout) { left: auto; right: 12px; }
+    .swipe-right #loading { bottom: 48px; }
+    @media (pointer: coarse) {
+      .button, .section > summary { min-height: 44px; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <nav id="comparison-links" aria-label="Comparison views" hidden>
+    <a class="button" href="./compare.html?mode=grid">Compare views</a>
+  </nav>
+  <button id="settings-toggle" class="button" type="button" aria-controls="panel" aria-expanded="false" hidden>Settings</button>
+  <aside id="panel" aria-labelledby="panel-title" hidden>
+    <header id="panel-header">
+      <h1 id="panel-title">Settings</h1>
+      <button id="settings-close" class="button" type="button" aria-label="Close settings">Close</button>
+    </header>
+    <div id="panel-content"></div>
+  </aside>
+  <div id="notice" role="status">Connecting…</div>
+  <canvas id="colorbar" aria-label="Colorbar" hidden></canvas>
+  <div id="loading" role="status" hidden></div>
+  <div id="readout" hidden><span id="probe-readout"></span><span id="selection"></span></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
