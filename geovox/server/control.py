@@ -32,9 +32,9 @@ from uuid import uuid4
 import numpy as np
 from websockets.exceptions import ConnectionClosed
 
-from ..core import fields
+from ..core import fields, reads
 from ..core.layer import MAX_VOLUME_LAYERS
-from .live import Dataset, _merge_items, current_scene, find_layer, mesh_object
+from .live import Dataset, _merge_items, checked_patch, current_scene, find_layer, mesh_object
 
 MAX_SAMPLE_POINTS = 4096
 MAX_STATS_SAMPLES = 64 * 2**20         # read at once
@@ -281,7 +281,8 @@ class SceneControl:
                  'an open page may have its own adjustments: get_state',
                  'indices are 0-based samples; coordinate = origin + index * step',
                  "range_source: 'value_range' (given), 'preview' (decimated samples, only of range_region if there "
-                 "is one) or 'source' (some full-resolution samples); stats of a slice or region is exact",
+                 "is one), 'source' (the file says it, or some full-resolution samples) or 'estimate' (some samples: "
+                 'the preview of a large file is still being read); stats of a slice or region is exact',
                  'grid (of a layer with its own spacing or extent, or a nodata value): sample i of its data lies at '
                  'origin + i * step; elsewhere it has no value (None in sample, invalid in stats). stats counts '
                  'samples of the volume, so a sample of a coarser layer counts several times']
@@ -313,7 +314,8 @@ class SceneControl:
 
         def read():
             rows = []
-            for p in idx:
+            samples = {layer.name: reads.points(layer.data, *idx.T) for layer in chosen}
+            for n, p in enumerate(idx):
                 values = {}
                 for layer in chosen:
                     keys = [key for axis in range(3) if (key := (layer.name, axis, int(p[axis]))) in written]
@@ -321,7 +323,7 @@ class SceneControl:
                         key = max(keys, key=written.get)
                         value = overrides[key][tuple(int(p[a]) for a in range(3) if a != key[1])]
                     else:
-                        value = np.asarray(layer.data[int(p[0]), int(p[1]), int(p[2])])[()]
+                        value = samples[layer.name][n]
                     values[layer.name] = ([int(c) for c in np.ravel(value)] if layer.encoding == 'rgba'
                                           else _number(value))  # RGBA layers: [r, g, b, a]
                 rows.append(dict(index=p.tolist(), coordinate=[
@@ -363,7 +365,7 @@ class SceneControl:
             out = []
             for layer in chosen:
                 if whole:  # the decimated preview already in memory (Viewer(clip=...): of that region)
-                    summary = self._summary(layer, np.asarray(layer._pv),
+                    summary = self._summary(layer, layer.preview_values(),
                                             f'preview, every {viewer._stride} samples')
                     # counts of the looked at samples only: not under the names of real counts
                     summary.update({f'sampled_{k}': summary.pop(k) for k in ('labels', 'label_count')
@@ -447,10 +449,11 @@ class SceneControl:
         if count == invalid:
             return result
         mean = total / (count - invalid)
-        preview = self._summary(layer, np.asarray(layer._pv), '')
+        preview = self._summary(layer, layer.preview_values(), '') if layer.has_preview else {}
         result.update(min=_number(min(low)), max=_number(max(high)), mean=_number(mean),
-                      std=_number(max(squares / (count - invalid) - mean ** 2, 0) ** 0.5),
-                      percentiles_source=f'preview, every {viewer._stride} samples')
+                      std=_number(max(squares / (count - invalid) - mean ** 2, 0) ** 0.5))
+        if preview:
+            result['percentiles_source'] = f'preview, every {viewer._stride} samples'
         result.update({k: preview[k] for k in ('percentiles', 'suggested_clim') if k in preview})
         if labels is not None:
             order = sorted(labels, key=labels.get, reverse=True)
@@ -563,7 +566,7 @@ class SceneControl:
     def _precheck(action, viewer, args):
         if action == 'update_scene':
             rest = {k: v for k, v in args.items() if k not in ('patch', 'missing', 'origin')}
-            fields.validate(viewer, {**(args.get('patch') or {}), **rest}, missing=args.get('missing', 'error'))
+            checked_patch(viewer, {**(args.get('patch') or {}), **rest}, args.get('missing', 'error'))
         elif action in ('refresh_layer', 'remove_layer', 'update_slice'):
             found = find_layer(viewer, args.get('layer'))
             if action == 'remove_layer' and found is viewer.layers[0]:
@@ -600,12 +603,12 @@ class SceneControl:
 
     async def _update_arrays(self, target, object_id, arrays=None, data=None, **given):
         """``arrays``: [[name, shape, dtype], ...] of the parts packed in the binary message,
-        in order ('positions', 'values', 'colors', 'uv', 'texture', 'attribute:<name>'); or
+        in order ('positions', 'faces', 'values', 'face_values', ..., 'attribute:<name>'); or
         the arrays as JSON."""
         if data is not None:
             raw, at = data.tobytes(), 0
-            if any(dtype not in ('<f4', '<f8') for *_, dtype in arrays or []):
-                raise ValueError('arrays are sent as <f4 or <f8')
+            if any(dtype not in (('<u4',) if part == 'faces' else ('<f4', '<f8')) for part, _, dtype in arrays or []):
+                raise ValueError('arrays are sent as <f4 or <f8, faces as <u4')
             sizes = [math.prod(shape) * np.dtype(dtype).itemsize for _, shape, dtype in arrays or []]
             if sum(sizes) != len(raw):
                 raise ValueError(f'the arrays {arrays} need {sum(sizes)} bytes, got {len(raw)}')
@@ -626,10 +629,10 @@ class SceneControl:
         return dict(removed=object_id, existed=bool(await target.remove_object(object_id)))
 
     @staticmethod
-    async def _upsert_mesh_layer(target, object_id, name, data=None, **style):
+    async def _upsert_mesh_layer(target, object_id, name, data=None, per_face=False, **style):
         if data is None:
-            raise ValueError('upsert_mesh_layer needs values, one per mesh vertex')
-        meta = await target.upsert_mesh_layer(object_id, name, data.ravel(), **style)
+            raise ValueError('upsert_mesh_layer needs values, one per vertex or triangle')
+        meta = await target.upsert_mesh_layer(object_id, name, **{'face_values' if per_face else 'values': data.ravel()}, **style)
         return dict(object_id=object_id, layer=meta)
 
     @staticmethod

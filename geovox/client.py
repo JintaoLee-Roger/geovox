@@ -159,47 +159,58 @@ class SceneClient:
 
     async def capture(self, view_id=None, *, wait_for_detail=True, max_size=1024,
                       format='jpeg', transparent=False, trim=False, padding=12, colorbars=None,
-                      colorbar_position='right'):
+                      colorbar_position='right', pixels=None, colorbar=False, dark_text=False):
         """Return the rendered image as a data URL, along with its scene state.
 
         Waits until the page shows every committed change, fully loaded (``wait_for_detail``).
         colorbars: layer names or value-colored object ids; matplotlib colorbars in
         the view's colormap and clim are added ``colorbar_position`` ('right' or
         'bottom') of the image (see ``geovox.output.figure``).
+        pixels: 256-8000, the longer side of the image whatever the size of the page, with the
+        slices read as finely as that needs; ``max_size`` is then not used.
+        format 'pdf' (``pixels`` 2560 unless given): the 3D scene as an image, axes, text and
+        colorbar as lines and text. colorbar: with the colorbar of the page beside the image.
+        dark_text: with ``transparent``, text for a light page whatever the background is here.
         """
+        if format == 'pdf' and colorbars:
+            raise ValueError("a PDF has the colorbar of the page: use colorbar=True, not colorbars")
         if type(max_size) is not int or not 64 <= max_size <= 4096:
             raise ValueError('capture max_size must be an integer in [64, 4096]')
         result = await self._command(
-            'capture', view_id, reply_timeout=90, wait_for_detail=wait_for_detail, max_size=max_size,
-            format=format, transparent=transparent, trim=trim, padding=padding,
+            'capture', view_id, reply_timeout=90 if pixels is None and format != 'pdf' else 360,
+            wait_for_detail=wait_for_detail, max_size=max_size, format=format, transparent=transparent,
+            trim=trim, padding=padding, **({} if pixels is None else dict(pixels=pixels)),
+            **(dict(colorbar=True) if colorbar else {}), **(dict(dark_text=True) if dark_text else {}),
         )
         return await self._attach_colorbars(result, colorbars, colorbar_position)
 
     async def render_scene(self, datasets=None, *, scene=None, width=1280, height=900,
                            max_size=1024, wait_for_detail=True, executable_path=None,
                            format='jpeg', transparent=False, trim=False, padding=12, colorbars=None,
-                           colorbar_position='right'):
+                           colorbar_position='right', pixels=None, colorbar=False, dark_text=False):
         """Render datasets in a headless local Chrome/Edge (no user-opened browser needed).
 
-        colorbars / colorbar_position: as for ``capture``, added to every image.
+        colorbars / colorbar_position / pixels / colorbar / dark_text: as for ``capture``, for every image.
         """
         from .output.render import render_scenes
 
+        if format == 'pdf' and colorbars:
+            raise ValueError("a PDF has the colorbar of the page: use colorbar=True, not colorbars")
         capture = dict(max_size=max_size, wait_for_detail=wait_for_detail, format=format,
-                       transparent=transparent, trim=trim, padding=padding)
+                       transparent=transparent, trim=trim, padding=padding, pixels=pixels, colorbar=colorbar, dark_text=dark_text)
         results = await render_scenes(self, self._base_url, datasets, scene=scene, width=width,
                                       height=height, capture=capture, executable_path=executable_path)
         return [await self._attach_colorbars(result, colorbars, colorbar_position) for result in results]
 
-    async def export_html(self, path, slices=None, *, scene=None, pane=None, bits=8, compact=True):
+    async def export_html(self, path, slices=None, *, scene=None, pane=None, bits=8, compact=True, data=None):
         """Write a dataset's scene as one HTML file on this machine, see ``Viewer.export_html``.
         Returns ``{path, bytes, slices, sizes}``."""
         if slices is not None:
             slices = {'xyz'[k] if k in (0, 1, 2) else k: list(v) if np.iterable(v) else v for k, v in slices.items()}
         result = await self._command('export_html', None, reply_timeout=600, slices=slices, scene=scene,
                                      pane=pane, bits=bits, compact=compact)
-        Path(path).write_text(result.pop('html'), encoding='utf-8', newline='\n')
-        return dict(path=str(path), **result)
+        from .output.shared import write_html
+        return {**result, **write_html(path, result.pop('html'), data)}
 
     async def save_scene(self, path, view_id=None, *, pane=None):
         """Save what a page shows as a JSON file on this machine, see ``Viewer.save_scene``.
@@ -296,23 +307,27 @@ class SceneClient:
 
         style: color, width (pixels), opacity, values + cmap/clim, colors, attributes, name,
         visible; per-vertex arrays as one array for all vertices or a list with one per line.
+        segments (m, 2): pairs of vertex indices, with ``lines`` the (n, 3) vertices, e.g. grid edges.
         """
         return await self._command('upsert_lines', None, object_id=object_id, lines=lines,
                                    pane=pane, **style)
 
     async def upsert_mesh(self, object_id, vertices, faces, *, pane=None, **style):
-        """Add or replace a triangle mesh (vertices in sample indices)."""
+        """Add or replace a triangle mesh (vertices in sample indices). style: color, opacity, values +
+        cmap/clim (one per vertex), face_values (one per triangle), colors, face_colors, edges, ...
+        as in ``Viewer.add_mesh``."""
         return await self._command('upsert_mesh', None, object_id=object_id, vertices=vertices,
                                    faces=faces, pane=pane, **style)
 
-    async def update_arrays(self, object_id, *, positions=None, values=None, colors=None,
-                            attributes=None, uv=None, texture=None, pane=None):
-        """Replace arrays of an object in place (same vertex count and topology), sent as
-        one binary message: positions (n, 3), values (n,), colors (n, 3|4), attributes
-        {name: (n,)}; a textured mesh: uv (n, 2), texture (same size). Pages update them
-        without rebuilding the object."""
+    async def update_arrays(self, object_id, *, positions=None, faces=None, values=None, colors=None,
+                            face_values=None, face_colors=None, attributes=None, uv=None, texture=None, pane=None):
+        """Replace arrays of an object in place, sent as one binary message: positions (n, 3),
+        values (n,), colors (n, 3|4), attributes {name: (n,)}; of a mesh also face_values (m,),
+        face_colors (m, 3|4), faces (m, 3), uv (n, 2), texture (same size). With new faces a mesh may get
+        another number of vertices and triangles; see ``Dataset.update_arrays``."""
         parts, chunks = [], []
-        named = dict(positions=positions, values=values, colors=colors, uv=uv, texture=texture)
+        named = dict(positions=positions, faces=faces, values=values, colors=colors, face_values=face_values,
+                     face_colors=face_colors, uv=uv, texture=texture)
         named.update({'attribute:' + k: v for k, v in (attributes or {}).items()})
         for part, array in named.items():
             if array is not None:
@@ -320,20 +335,27 @@ class SceneClient:
                 if part == 'texture' and array.dtype == np.uint8:
                     array = array / 255  # images travel as floats in [0, 1]
                 # positions in full precision: the server subtracts the origin of map coordinates
-                array = np.asarray(array, dtype='<f8' if part == 'positions' else '<f4')
+                if part == 'faces' and (array.dtype.kind not in 'iu' or array.size and array.min() < 0):
+                    raise ValueError('faces must be vertex indices')
+                array = np.asarray(array, dtype={'positions': '<f8', 'faces': '<u4'}.get(part, '<f4'))
                 parts.append([part, list(array.shape), array.dtype.str])
                 chunks.append(np.frombuffer(array.tobytes(), np.uint8))
         if not parts:
-            raise ValueError('give positions, values, colors or attributes')
+            raise ValueError('give positions, faces, values, colors or attributes')
         return await self._command('update_arrays', None, binary=np.concatenate(chunks),
                                    object_id=object_id, arrays=parts, pane=pane)
 
-    async def upsert_mesh_layer(self, object_id, name, values, *, pane=None, **style):
-        """Color a mesh by more per-vertex values (one per vertex), drawn over its colors.
+    async def upsert_mesh_layer(self, object_id, name, values=None, *, face_values=None, pane=None, **style):
+        """Color a mesh by more values, drawn over its colors: one per vertex, or ``face_values``,
+        one per triangle.
 
         style: cmap, clim, alpha, visible. Replacing a layer keeps the style not given.
         Change style later with ``update_scene(objects=[{'id': ..., 'layers': [...]}])``.
         """
+        if (values is None) == (face_values is None):
+            raise ValueError('give values, one per vertex, or face_values, one per triangle')
+        if values is None:
+            values, style['per_face'] = face_values, True
         array = np.ascontiguousarray(values, dtype=np.float32)
         return await self._command('upsert_mesh_layer', None, binary=array, object_id=object_id,
                                    name=name, pane=pane, **style)

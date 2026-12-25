@@ -6,6 +6,8 @@ Viewer, the open pages, the event loop and the port to the Server. Messages: see
 
 import asyncio
 import concurrent.futures
+import functools
+import gzip
 import hashlib
 import html
 import json
@@ -15,7 +17,7 @@ import mimetypes
 import re
 import threading
 import time
-from functools import partial
+from collections import deque
 from http import HTTPStatus
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import uuid4
@@ -26,19 +28,28 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Response
 
 from .. import colormaps
-from ..core.layer import WIRE_ITEMSIZE
+from . import rendering
 from .control import SceneControl
-from .live import Page
+from .live import Dataset, Page
 from .protocol import WEB_DIR, frame, init_message, lut_frames, page_title
+from .slices import Request, SliceFeed
 
 log = logging.getLogger(__name__)
-COARSE_PX = 192       # coarse slice size (longest axis)
-STRIP_BYTES = 128 * 1024  # strip / slab size
 # flow control: max bytes sent but not yet acked by the client. Without it, ssh
 # tunnels and socket buffers swallow megabytes and a new request queues behind them.
 WINDOW_BYTES = 256 * 1024  # ~100 ms at 20 Mbps; still >10 MB/s throughput at 20 ms RTT
+FAST = 20e6  # bytes/s: above it, compressing takes longer than sending what it saves
+CHUNKS = 2 ** 17, 2 ** 24  # bytes of one read of something large: few on a slow link, where slices wait behind them
+KEPT_BYTES = 128 * 2 ** 20  # of what is being read that way
 PAGE_MESSAGE_BYTES = 2 ** 24      # largest message from a browser page
+RUN = uuid4().hex[:12]  # versions of objects count from 1 in every process
 _SERVING = {}  # port -> Server on it in this process (a notebook cell run again replaces it)
+
+
+@functools.lru_cache(maxsize=64)
+def _packed(path, _changed):
+    """A script of the page compressed: about a fifth, which counts over a remote connection."""
+    return gzip.compress(path.read_bytes(), 6, mtime=0)
 
 
 class _QuietHandshake(logging.Filter):
@@ -57,6 +68,55 @@ class _QuietHandshake(logging.Filter):
         return True
 
 
+def _count(query, name, default):
+    """A number in a query."""
+    text = query.get(name, [''])[0]
+    return int(text) if text.isascii() and text.isdigit() and len(text) < 16 else default
+
+
+class _Link:
+    """The binary frames of one page, with flow control and a measured speed."""
+
+    def __init__(self, ws):
+        self._ws, self._acked = ws, asyncio.Condition()
+        self._inflight = 0
+        self._sent = deque()     # when the frames on their way were sent
+        self._last = 0.0         # when the last one arrived
+        self._took = [0.0, 0.0]  # bytes and seconds of the latest ones
+        self._speed = math.inf   # bytes/s
+
+    async def send(self, frame):
+        async with self._acked:
+            await self._acked.wait_for(lambda: self._inflight < WINDOW_BYTES)
+            self._sent.append(time.perf_counter())
+            self._inflight += len(frame)
+        await self._ws.send(frame)
+
+    async def say(self, message):
+        await self._ws.send(json.dumps(message))
+
+    async def acknowledged(self, size):
+        async with self._acked:
+            self._inflight = max(0, self._inflight - size)
+            if self._sent:  # only the time on the way: not that of making the frames
+                now = time.perf_counter()
+                busy, self._last = now - max(self._last, self._sent.popleft()), now
+                self._took = [0.85 * a + b for a, b in zip(self._took, (size, busy))]
+                if self._took[0] >= 64 * 1024:
+                    self._speed = self._took[0] / max(1e-5, self._took[1])
+            self._acked.notify_all()
+
+    @property
+    def fast(self):
+        """The same computer, or a network as quick: no use in compressing. Measured, since a page
+        behind an ssh tunnel looks like one on this computer too."""
+        return FAST < self._speed < math.inf
+
+    def seconds(self, size):
+        """How long ``size`` more bytes would take."""
+        return (self._inflight + size) / self._speed
+
+
 # a child of 'websockets.server', so its level and handlers still apply
 _ws_log = logging.getLogger('websockets.server.geovox')
 _ws_log.addFilter(_QuietHandshake())
@@ -73,6 +133,8 @@ class Server:
         self.batch_depth = 0      # > 0: pages' messages are kept back (Viewer.batch)
         self.quiet = False        # serving only for save_png: nothing to open
         self.loop = None
+        self._bodies = {}         # key -> blocks for volume rendering that pages are reading
+        self._previewing = {}     # id(layer) -> task that finishes its preview
         self.listening = threading.Event()  # set while the server accepts connections
         self._thread = None
         self._stop = None
@@ -132,6 +194,8 @@ class Server:
             port = hub.port
             _SERVING[port] = self
             self.listening.set()
+            for view in hub._panes().values():
+                self.finish_previews(view)
             try:
                 await self._stop
             finally:
@@ -151,6 +215,26 @@ class Server:
         thread = self._thread
         if wait and thread is not None and thread is not threading.current_thread():
             thread.join(10)
+
+    def finish_previews(self, view):
+        """Read the previews that were put off (they take long) while the pages are open."""
+        for layer in view.layers:
+            if layer._reading is not None and id(layer) not in self._previewing:
+                task = self._previewing[id(layer)] = asyncio.create_task(self._finish_preview(view, layer))
+                task.add_done_callback(lambda _, key=id(layer): self._previewing.pop(key, None))
+
+    async def _finish_preview(self, view, layer):
+        def wanted():
+            return any(l is layer for l in view.layers) and any(v is view for v in self.viewer._panes().values())
+
+        try:
+            while layer._reading is not None and wanted():
+                news = await layer.finish_preview(lambda: (4, layer.id), wanted)
+                if news:
+                    Dataset(view, self.viewer)._preview_ready(layer, news)
+        except Exception as exc:  # the slices may be readable, or say what is wrong
+            log.warning('geovox: reading the preview of layer %r failed (%s: %s)', layer.name,
+                        type(exc).__name__, exc)
 
     # ------------------------------------------------------ calls into the loop
     def wait(self, make):
@@ -227,10 +311,10 @@ class Server:
             query = parse_qs(parsed.query)
             asset = view.geometry.get(key) if view is not None else None
             version = asset.meta.get('version') if asset is not None else None
-            payload = None if asset is None else asset.payload
+            payload, spans = (None, {}) if asset is None else (asset.payload, asset.parts())
             if version is not None and query.get('version') != [str(version)]:
                 # updated while the browser was loading it (update_arrays), or replaced
-                payload = next((p for old, p in asset.recent if query.get('version') == [str(old)]), None)
+                payload, spans = next(((p, s) for old, p, s in asset.recent if query.get('version') == [str(old)]), (None, {}))
                 asset = None if payload is None else asset
             if 'layer' in query:  # one mesh layer's values, at the version the browser asked for
                 found = asset.layers.get(query['layer'][0]) if asset is not None else None
@@ -238,19 +322,25 @@ class Server:
                     found = None
                 payload = None if found is None else found[1]
             elif 'part' in query:  # one array of the object (update_arrays)
-                span = asset.parts().get(query['part'][0]) if asset is not None else None
+                span = spans.get(query['part'][0])
                 payload = None if span is None else payload[span[0]:span[1]]
             if payload is None or len(rest) != 1 or not rest[0].isascii() or not rest[0].isdigit():
                 return connection.respond(HTTPStatus.NOT_FOUND, 'Unknown geometry chunk\n')
             start = int(rest[0])
+            size = _count(query, 'bytes', CHUNKS[0])  # what the page finds quick on its connection
+            size = min(max(size, CHUNKS[0]), CHUNKS[1])
             if start >= len(payload):
                 return connection.respond(HTTPStatus.NOT_FOUND, 'Unknown geometry chunk\n')
-            return self._response(payload[start:start + 512 * 1024], 'application/octet-stream', request)
-        if path.startswith('/export/'):  # a file made by Save HTML in a page
-            made = next((p.export[1] for p in self.pages.values() if p.export and p.export[0] == path[8:]), None)
-            if made is None:
-                return connection.respond(HTTPStatus.NOT_FOUND, 'Unknown export\n')
-            return self._response(made, 'text/html; charset=utf-8', request)
+            etag = None
+            if version is not None and 'layer' not in query:  # the path has the version: no need to hash the data
+                etag = f'"{RUN}-{hashlib.sha1(request.path.encode()).hexdigest()[:24]}"'
+            return self._response(payload[start:start + size], 'application/octet-stream', request, etag)
+        if path.startswith('/export/'):  # a file made by Save HTML or Save PDF in a page
+            for page in list(self.pages.values()):
+                for made, kind in (page.export, 'text/html; charset=utf-8'), (page.figure, 'application/pdf'):
+                    if made and made[0] == path[8:]:
+                        return self._response(made[1], kind, request)
+            return connection.respond(HTTPStatus.NOT_FOUND, 'Unknown export\n')
         if path == '/preview':
             if view is None:
                 return connection.respond(HTTPStatus.NOT_FOUND, 'Unknown view\n')
@@ -268,8 +358,48 @@ class Server:
                         raise ValueError(box)
             except (KeyError, ValueError, StopIteration, IndexError):
                 return connection.respond(HTTPStatus.NOT_FOUND, 'Unknown preview\n')
-            body, etag = await view._previews.body(layer, factor, box)
-            return self._response(body, 'application/octet-stream', request, etag)
+            try:
+                body, etag = await view._previews.body(layer, factor, box)
+            except LookupError as exc:
+                return connection.respond(HTTPStatus.NOT_FOUND, f'{exc}\n')
+            start, size = _count(query, 'from', 0), _count(query, 'bytes', len(body))
+            piece = '' if size >= len(body) else f'-{start}-{size}'
+            response = self._response(body[start:start + size], 'application/octet-stream', request, etag[:-1] + piece + '"')
+            if piece:
+                response.headers['Geovox-Size'], response.headers['Geovox-Body'] = str(len(body)), etag.strip('"')
+            return response
+        if path == '/volume':  # for volume rendering
+            query = parse_qs(parsed.query)
+            start, size = _count(query, 'from', 0), _count(query, 'bytes', 0)
+            if 'body' in query:  # more of a block
+                body = self._bodies.get(query['body'][0])
+                if body is None:
+                    return connection.respond(HTTPStatus.GONE, 'read it again\n')
+                return self._piece(query['body'][0], body, start, size)
+            layer = view and next((l for l in view.layers if [l.name] == query.get('name')), None)
+            try:
+                if layer is None:
+                    raise LookupError('no such layer')
+                v = [int(s) for s in query['box'][0].split(',')]
+                box = list(zip(v[::2], v[1::2]))
+                if len(v) != 6 or not all(0 <= lo < hi <= n for (lo, hi), n in zip(box, view.shape)):
+                    raise ValueError('box: x0,x1,y0,y1,z0,z1 inside the volume')
+                page = self.pages.get(query.get('view_id', [None])[0])
+                compress = view.compression == 'auto' and not (page and page.link and page.link.fast)
+                body = await rendering.body(layer, box, int(query['block'][0]) if 'block' in query else None, compress)
+            except LookupError as exc:
+                return connection.respond(HTTPStatus.NOT_FOUND, f'{exc}\n')
+            except ValueError as exc:
+                return connection.respond(HTTPStatus.BAD_REQUEST, f'{exc}\n')
+            except Exception as exc:  # the file cannot be read
+                log.warning('geovox: reading layer %r failed (%s: %s)', layer.name, type(exc).__name__, exc)
+                return connection.respond(HTTPStatus.INTERNAL_SERVER_ERROR, f'{type(exc).__name__}: {exc}\n')
+            key = uuid4().hex
+            if 0 < size < len(body):
+                self._bodies[key] = body
+                while sum(map(len, self._bodies.values())) > KEPT_BYTES:
+                    del self._bodies[next(iter(self._bodies))]  # the oldest: nobody reads it any more
+            return self._piece(key, body, 0, size or len(body))
         if path.startswith('/cmap/'):
             try:
                 lut = colormaps.lut(unquote(path[len('/cmap/'):]))
@@ -288,7 +418,7 @@ class Server:
         if path in ('/compare.html', '/comparison.json') and not hub._comparison:
             return connection.respond(HTTPStatus.NOT_FOUND, 'No comparison configured\n')
         if path == '/comparison.json':
-            entries = [dict(pane=pane, name=view.name, controls=view.view['controls'])
+            entries = [dict(pane=pane, name=view.name, controls=view.view['controls'], credit=view.view['credit'])
                        for pane, view in hub._comparison.items()]
             document = entries
             if parse_qs(parsed.query).get('include_settings') == ['1']:
@@ -300,12 +430,16 @@ class Server:
         ctype = mimetypes.guess_type(f.name)[0] or 'application/octet-stream'
         if f.suffix == '.js':
             ctype = 'text/javascript'
-        body = f.read_bytes()
+        packed = f.suffix == '.js' and 'gzip' in request.headers.get('Accept-Encoding', '')
+        body = _packed(f, f.stat().st_mtime_ns) if packed else f.read_bytes()
         if path in ('/index.html', '/compare.html'):
             title = page_title(hub, path, view)
             body = re.sub(rb'<title>.*?</title>', f'<title>{html.escape(title)}</title>'.encode(),
                           body, count=1)
         response = self._response(body, ctype, request)
+        if packed:
+            response.headers['Content-Encoding'] = 'gzip'
+            response.headers['Vary'] = 'Accept-Encoding'
         if path == '/embed.js':
             # The module can be imported by the host page. Data remains on the viewer origin.
             response.headers['Access-Control-Allow-Origin'] = '*'
@@ -322,6 +456,15 @@ class Server:
         if f.suffix in ('.js', '.mjs'):
             ctype = 'text/javascript'
         return self._response(f.read_bytes(), ctype, request)
+
+    def _piece(self, key, body, start, size):
+        """Some bytes of a block, the first or more of it (``_bodies``)."""
+        if start + size >= len(body):
+            self._bodies.pop(key, None)
+        part = body[start:start + size]
+        return Response(200, 'OK', Headers([
+            ('Content-Type', 'application/octet-stream'), ('Content-Length', str(len(part))), ('Cache-Control', 'no-store'),
+            ('Geovox-Size', str(len(body))), ('Geovox-Body', key)]), part)
 
     @staticmethod
     def _response(body, ctype, request=None, etag=None):
@@ -359,7 +502,7 @@ class Server:
     async def _serve_page(self, ws, page):
         """One page from its first message until it closes."""
         v, control, view_id, pane = page.viewer, self.control, page.view_id, page.pane
-        pack = partial(frame, compress=v.compression == 'auto')
+
         # The snapshot and the start of the pushes happen together (no await in between):
         # every change is either in the snapshot or pushed after it.
         page.started = True
@@ -367,65 +510,16 @@ class Server:
                                change_events=bool(page.change_callbacks())), allow_nan=False)
         luts = [f for layer in v.layers for f in lut_frames(v, layer)]
         await ws.send(init)
+        link = page.link = _Link(ws)
         for f in luts:
-            await ws.send(f)
+            await link.send(f)
         # previews are fetched over HTTP (cached by the browser); queued pushes go out now
 
-        inflight = [0]
-        acked = asyncio.Condition()
+        def pack(header, arrays):  # v.compression may change while the page is open
+            return frame(header, arrays, compress=v.compression == 'auto' and not link.fast)
 
-        async def tx(frame: bytes):
-            async with acked:
-                await acked.wait_for(lambda: inflight[0] < WINDOW_BYTES)
-                inflight[0] += len(frame)
-            await ws.send(frame)
-
-        tasks = {asyncio.create_task(page._run_outbox(tx))}
-        latest = {}
-        read_locks = [asyncio.Lock() for _ in range(3)]  # one read at a time per axis
-
-        async def send_slice(slot, axis, index, req, max_px, factor, f2, window):
-            async with read_locks[axis]:
-                if latest.get(slot) != req:  # superseded while queued: skip the read
-                    return
-                t0 = time.perf_counter()
-                layers = list(v.layers)  # one consistent layer list, even if layers change meanwhile
-                overrides = [v.overrides.get((layer.name, axis, index)) for layer in layers]
-                part = (slice(None), slice(None)) if window is None else tuple(slice(lo, hi) for lo, hi in window)
-                raw = await asyncio.to_thread(lambda: [
-                    (layer, data[part] if data is not None else layer.slice(axis, index, window))
-                    for layer, data in zip(layers, overrides)
-                ])
-                read_ms = (time.perf_counter() - t0) * 1000
-            if latest.get(slot) != req:  # superseded while reading
-                return
-            h, w = raw[0][1].shape[:2]  # RGBA layers have a trailing channel axis
-            final_f = factor or max(1, math.ceil(max(h, w) / max(1, max_px)))
-            coarse_f = max(final_f, math.ceil(max(h, w) / COARSE_PX))
-            base = dict(type='slice', axis=axis, slot=slot, index=index, req=req, read_ms=round(read_ms, 1),
-                        window=None if window is None else [list(w) for w in window])
-            dtypes = await asyncio.to_thread(lambda: [l.wire_dtype(a, f2=l.id in f2) for l, a in raw])
-            if latest.get(slot) != req:
-                return
-
-            def enc(f, rows=slice(None)):
-                return [(l.id, *l.encode(a[::f, ::f][rows], dtype=dtype))
-                        for (l, a), dtype in zip(raw, dtypes)]
-
-            if coarse_f > final_f:
-                await tx(pack(dict(base, stage='coarse', factor=coarse_f, row0=0,
-                                          final=False), enc(coarse_f)))
-            # requested level, in row strips; abort when superseded
-            fh = -(-h // final_f)
-            row_bytes = -(-w // final_f) * sum(WIRE_ITEMSIZE[dtype] for dtype in dtypes)
-            step = max(1, STRIP_BYTES // row_bytes)
-            for r0 in range(0, fh, step):
-                if latest.get(slot) != req:
-                    return
-                r1 = min(fh, r0 + step)
-                await tx(pack(dict(base, stage='full', factor=final_f, row0=r0,
-                                          rows_total=fh, final=r1 >= fh),
-                                     enc(final_f, slice(r0, r1))))
+        tasks = {asyncio.create_task(page._run_outbox(link.send))}
+        feeds = {}  # slot -> SliceFeed
 
         def spawn(task):
             if task is not None:
@@ -446,31 +540,31 @@ class Server:
                 spawn(page._dispatch_change(m))
             elif kind == 'export_html' and page.ready:
                 spawn(asyncio.create_task(page._run_export(m.get('slices'), m.get('bits', 8), m.get('scene'))))
+            elif kind == 'upload' and page.ready:
+                page._receive_upload(str(m['id']), m['data'])
+            elif kind == 'figure' and page.ready:
+                spawn(asyncio.create_task(page._run_figure(str(m['id']), m['figure'])))
             elif kind == 'message' and page.ready:
                 if isinstance(m.get('id'), str):
                     spawn(page._dispatch_message(m['id'], m.get('message')))
             elif kind == 'scene_reply':
                 control.reply(view_id, m)
             elif kind == 'ack':
-                async with acked:
-                    inflight[0] = max(0, inflight[0] - int(m['bytes']))
-                    acked.notify_all()
+                await link.acknowledged(int(m['bytes']))
             elif kind == 'slice':
-                axis = int(m['axis'])
-                slot = int(m.get('slot', axis))
-                if not 0 <= slot < len(v.slice_axes) or v.slice_axes[slot] != axis:
+                try:
+                    request = Request(m, v)
+                except LookupError:  # the slice or the layers were removed meanwhile
                     return
-                index = min(max(int(m['index']), 0), v.shape[axis] - 1)
-                req = int(m['req'])
-                max_px, factor = int(m.get('max_px', 1 << 20)), max(0, int(m.get('factor', 0)))
-                f2 = {int(i) for i in m.get('f2', [])}
-                window = None
-                if m.get('window') is not None:  # [[r0, r1], [c0, c1]]: a part of the plane (the region)
-                    sizes = [n for a, n in enumerate(v.shape) if a != axis]
-                    window = [(min(max(int(lo), 0), n - 1), min(max(int(hi), int(lo) + 1), n))
-                              for (lo, hi), n in zip(m['window'], sizes)]
-                latest[slot] = req
-                spawn(asyncio.create_task(send_slice(slot, axis, index, req, max_px, factor, f2, window)))
+                feed = feeds.get(request.slot)
+                if feed is None:
+                    feed = feeds[request.slot] = SliceFeed(v, pack, link, page.dataset._restyled)
+                    spawn(asyncio.create_task(feed.run()))
+                feed.want(request)
+            elif kind == 'slice_moved':  # away from where it was read; the next request says where
+                feed = feeds.get(int(m['slot']))
+                if feed is not None:
+                    feed.drop()
             else:
                 raise ValueError(f'unknown message type {kind!r}')
 
@@ -485,6 +579,8 @@ class Server:
                     log.warning('geovox: ignored malformed message (%s: %s)', type(exc).__name__, exc)
         finally:
             page.ready = page.started = False
+            for feed in feeds.values():
+                feed.close()
             remaining = list(tasks)
             for task in remaining:
                 task.cancel()

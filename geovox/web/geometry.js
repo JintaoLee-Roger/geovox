@@ -1,4 +1,5 @@
 import * as THREE from './vendor/three.module.js';
+import { pieces } from './protocol.js';
 
 const luts = new Map();
 
@@ -37,8 +38,12 @@ async function readGeometry(meta, signal, pane, onBytes, layer = null, part = nu
     if (layer.view_id) query.set('layer_view', layer.view_id);
   }
   for (let offset = 0; offset < nbytes;) {
+    if (offset) await pieces.turn();
+    const asked = pieces.bytes, since = performance.now();
+    query.set('bytes', asked);
     const url = new URL(`./geometry/${encodeURIComponent(meta.id)}/${offset}?${query}`, import.meta.url);
-    const response = await fetch(url, { signal });
+    // an array of an update is out of date with the next one: not worth storing in the browser's cache
+    const response = await fetch(url, { signal, ...(part && { cache: 'no-store' }) });
     if (!response.ok) throw new Error('Cannot load ' + meta.name);
     const start = offset;
     const reader = response.body.getReader();  // stream so progress moves within a chunk
@@ -51,8 +56,57 @@ async function readGeometry(meta, signal, pane, onBytes, layer = null, part = nu
       onBytes(offset);
     }
     if (offset === start) throw new Error('Invalid geometry chunk');
+    pieces.took(performance.now() - since, asked, offset - start === asked);
   }
   return payload;
+}
+
+// sRGB bytes as the linear numbers three.js draws with
+const LINEAR = Float32Array.from({ length: 256 }, (_, i) =>
+  new THREE.Color().setRGB(i / 255, 0, 0, THREE.SRGBColorSpace).r);
+
+// Smooth vertex normals of indexed triangles: as three.js computes them, several times faster.
+function vertexNormals(p, index) {
+  const n = new Float32Array(p.length);
+  for (let i = 0; i < index.length; i += 3) {
+    const a = 3 * index[i], b = 3 * index[i + 1], c = 3 * index[i + 2];
+    const cx = p[c] - p[b], cy = p[c + 1] - p[b + 1], cz = p[c + 2] - p[b + 2];
+    const ax = p[a] - p[b], ay = p[a + 1] - p[b + 1], az = p[a + 2] - p[b + 2];
+    const x = cy * az - cz * ay, y = cz * ax - cx * az, z = cx * ay - cy * ax;
+    n[a] += x; n[a + 1] += y; n[a + 2] += z;
+    n[b] += x; n[b + 1] += y; n[b + 2] += z;
+    n[c] += x; n[c + 1] += y; n[c + 2] += z;
+  }
+  for (let i = 0; i < n.length; i += 3) {
+    const s = 1 / (Math.sqrt(n[i] * n[i] + n[i + 1] * n[i + 1] + n[i + 2] * n[i + 2]) || 1);
+    n[i] *= s; n[i + 1] *= s; n[i + 2] *= s;
+  }
+  return n;
+}
+
+// Every edge of indexed triangles once, as pairs of vertex numbers (n: the number of vertices).
+function triangleEdges(index, n) {
+  const from = new Uint32Array(n + 1), far = new Uint32Array(index.length);  // edges by their lower vertex
+  const other = (i) => index[i % 3 === 2 ? i - 2 : i + 1];
+  for (let i = 0; i < index.length; i++) from[Math.min(index[i], other(i)) + 1]++;
+  for (let v = 0; v < n; v++) from[v + 1] += from[v];
+  const at = from.slice();
+  for (let i = 0; i < index.length; i++) {
+    const a = index[i], b = other(i);
+    far[at[Math.min(a, b)]++] = Math.max(a, b);
+  }
+  const edges = new Uint32Array(2 * index.length), seen = new Uint32Array(n);
+  let k = 0;
+  for (let v = 0; v < n; v++) {
+    for (let i = from[v]; i < from[v + 1]; i++) {
+      const w = far[i];
+      if (seen[w] === v + 1) continue;
+      seen[w] = v + 1;
+      edges[k++] = v;
+      edges[k++] = w;
+    }
+  }
+  return edges.slice(0, k);
 }
 
 const finiteValue = (value) => Number.isFinite(value) ? value : null;
@@ -61,9 +115,8 @@ const linearColor = (rgb) => new THREE.Color().setRGB(...rgb, THREE.SRGBColorSpa
 // Two-sided Blinn-Phong on the final display color (after Three's sRGB encoding),
 // ambient + diffuse = 1 keeps a lit-facing surface at its
 // exact (colormap) color. Specular is off for value/RGBA-colored meshes.
-const LIGHT_VERTEX = 'varying vec3 vSeisNormal;\nvarying vec3 vSeisView;\n';
-const LIGHT_FRAGMENT = `varying vec3 vSeisNormal;
-varying vec3 vSeisView;
+const LIGHT_VARYINGS = (flat) => (flat ? '' : 'varying vec3 vSeisNormal;\n') + 'varying vec3 vSeisView;\n';
+const LIGHT_FRAGMENT = `
 uniform float seisAmbient, seisDiffuse, seisSpecular, seisShininess, seisSpecularOn;
 uniform vec3 seisLightColor, seisHeadlight, seisFixedLight;
 `;
@@ -99,8 +152,9 @@ const TEXTURE_VALUES = `{
   diffuseColor *= texture2D(seisTexLut, vec2((floor(t * 255.0 + 0.5) + 0.5) / 256.0, 0.5));
 }`;
 
-const lightApply = (direction) => `{
-  vec3 n = normalize(vSeisNormal);
+// flat: the normal of the triangle itself, from how the position changes between pixels
+const lightApply = (direction, flat) => `{
+  vec3 n = normalize(${flat ? 'cross(dFdx(vSeisView), dFdy(vSeisView))' : 'vSeisNormal'});
   vec3 v = normalize(vSeisView);
   if (dot(n, v) < 0.0) n = -n;  // two-sided: the visible side faces the viewer
   vec3 l = normalize(${direction});
@@ -232,7 +286,7 @@ export function markPixels(object, world, camera, height) {
   return value * sceneScale(object) * camera.projectionMatrix.elements[5] * height / 2 / Math.max(depth, 1e-9);
 }
 
-function lineObject(positions, segments) {
+export function lineObject(positions, segments) {
   const geometry = new THREE.InstancedBufferGeometry();
   geometry.setAttribute('corner', new THREE.Float32BufferAttribute([0, -1, 1, -1, 1, 1, 0, 1], 2));
   geometry.setIndex([0, 1, 2, 0, 2, 3]);
@@ -286,6 +340,7 @@ export class GeometryLayer {
     this.light = light;
     this.specularOn = { value: 1 };
     this.pane = pane;
+    this.mesh = null;  // a mesh's own arrays: { positions, index, uv }
     this.layers = new Map();  // name -> { meta, values, lut: DataTexture, style: { value: Vector4 } }
     this.object = null;
     this.controller = null;
@@ -296,11 +351,12 @@ export class GeometryLayer {
     this.updating = null;
   }
 
-  load() {
+  // before: something to wait for with what was read, so that objects come in their order
+  load(before = null) {
     if (this.object || this.loading) return this.loading;
     const controller = this.controller = new AbortController();
     this.error = null;
-    const task = this._load(controller.signal).catch((error) => {
+    const task = this._load(controller.signal, before).catch((error) => {
       if (!controller.signal.aborted) this.error = error.message;
     }).finally(() => {
       if (this.loading === task) this.loading = null;
@@ -310,7 +366,57 @@ export class GeometryLayer {
     return task;
   }
 
-  async _load(signal) {
+  // Meshes keep the arrays as they came: positions, triangles, uv. Values or colors per triangle
+  // need corners of their own: then every triangle gets three vertices (`corners`).
+  _onCorners(array, width, perFace = false) {
+    if (!this.corners) return array;
+    const { index } = this.mesh;
+    const out = new array.constructor(index.length * width);
+    for (let k = 0; k < width; k++) {
+      if (perFace) {
+        for (let c = k, i = k; c < out.length; i += width, c += 3 * width) {
+          out[c] = out[c + width] = out[c + 2 * width] = array[i];
+        }
+      } else for (let i = 0, c = k; i < index.length; i++, c += width) out[c] = array[index[i] * width + k];
+    }
+    return out;
+  }
+
+  _meshGeometry() {
+    this.corners = !!this.meta.per_face || [...this.layers.values()].some((layer) => layer.meta.per_face);
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(this._onCorners(this.mesh.positions, 3), 3));
+    if (!this.corners) geometry.setIndex(new THREE.BufferAttribute(this.mesh.index, 1));
+    if (this.mesh.uv) geometry.setAttribute('uv', new THREE.BufferAttribute(this._onCorners(this.mesh.uv, 2), 2));
+    return geometry;
+  }
+
+  // smooth over shared vertices, also where every triangle has its own
+  _normals(geometry) {
+    const normals = this._onCorners(vertexNormals(this.mesh.positions, this.mesh.index), 3);
+    const { normal } = geometry.attributes;
+    if (!normal) geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    else {
+      normal.array.set(normals);
+      normal.needsUpdate = true;
+    }
+  }
+
+  // New triangles, or values per triangle for the first time: the same object with another geometry.
+  // The material stays, as another one would be compiled again, unless the layers changed (newMaterial).
+  _rebuildMesh(lut = null, newMaterial = false) {
+    const { geometry, material } = this.object;
+    this.object.geometry = this._meshGeometry();
+    geometry.dispose();
+    if (newMaterial) {
+      this.object.material = this._meshMaterial(this.object.geometry);
+      material.dispose();
+    } else this._shadingArrays(this.object.geometry);
+    if (this.edgeLines) this._edges(true);
+    this.style({}, lut);
+  }
+
+  async _load(signal, before) {
     const meta = this.meta;
     const name = meta.name || meta.id;
     reportProgress(this, { name, loaded: 0, total: meta.nbytes });
@@ -318,14 +424,16 @@ export class GeometryLayer {
       (loaded) => reportProgress(this, { name, loaded, total: meta.nbytes }));
     const lut = meta.values ? await fetchLut(meta.cmap) : null;
     const layers = await Promise.all((meta.layers ?? []).map((m) => this._readLayer(m, signal)));
+    await before;
     if (signal.aborted) return;
     const { count, triangles, channels } = meta;
+    const colored = meta.per_face ? triangles : count;  // as many colors or values
     const positions = new Float32Array(bytes.buffer, 0, count * 3);
     const indices = new Uint32Array(bytes.buffer, positions.byteLength, triangles * 3 + (meta.segments ?? 0) * 2);
     let offset = positions.byteLength + indices.byteLength;
-    this.colors = new Uint8Array(bytes.buffer, offset, count * channels);
+    this.colors = new Uint8Array(bytes.buffer, offset, colored * channels);
     offset += Math.ceil(this.colors.byteLength / 4) * 4;
-    this.values = meta.values && !meta.texture ? new Float32Array(bytes.buffer, offset, count) : null;
+    this.values = meta.values && !meta.texture ? new Float32Array(bytes.buffer, offset, colored) : null;
     offset += this.values?.byteLength ?? 0;
     this.attributes = Object.fromEntries(meta.attributes.map((key) => {
       const values = new Float32Array(bytes.buffer, offset, count);
@@ -333,10 +441,9 @@ export class GeometryLayer {
       return [key, values];
     }));
 
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    if (triangles) this.mesh = { positions, index: indices, uv: null };
     if (meta.texture) {
-      geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(bytes.buffer, offset, count * 2), 2));
+      this.mesh.uv = new Float32Array(bytes.buffer, offset, count * 2);
       offset += count * 8;
       const [h, w] = meta.texture.shape;
       this._setTexture(bytes.slice(offset, offset + 4 * h * w));
@@ -346,9 +453,11 @@ export class GeometryLayer {
     if (meta.kind === 'lines') {
       this.object = lineObject(positions, indices);
     } else if (triangles) {
-      geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+      const geometry = this._meshGeometry();
       this.object = new THREE.Mesh(geometry, this._meshMaterial(geometry));
     } else {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
       this.object = new THREE.Points(geometry, new THREE.PointsMaterial({ sizeAttenuation: false }));
     }
     this.object.userData.geometryId = meta.id;
@@ -401,21 +510,34 @@ export class GeometryLayer {
     return finiteValue(this.textureValues[y * w + x]);
   }
 
+  // what a mesh material reads besides positions, uv and colors: layer values and normals
+  _shadingArrays(geometry) {
+    for (let k = 0; k < MAX_MESH_LAYERS; k++) geometry.deleteAttribute('seisLayer' + k);
+    [...this.layers.values()].forEach((layer, k) => geometry.setAttribute('seisLayer' + k, new THREE.BufferAttribute(
+      this._onCorners(layer.values, 1, layer.meta.per_face), 1)));
+    if (this._shading() !== 'smooth') geometry.deleteAttribute('normal');
+    else if (!geometry.hasAttribute('normal')) this._normals(geometry);
+  }
+
+  // Lines have no area to take a normal from: a wireframe is always lit smoothly.
+  _shading() {
+    const { lighting, flat_shading, wireframe } = this.meta;
+    return !lighting ? 'none' : flat_shading && !wireframe ? 'flat' : 'smooth';
+  }
+
   _meshMaterial(geometry) {
     // Pulled slightly forward by a constant (no slope factor: steep meshes like faults
     // would poke through slices): a mesh lying in a slice plane also covers the slice
     // intersection lines there instead of z-fighting with them.
     const material = new THREE.MeshBasicMaterial({
       side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 0, polygonOffsetUnits: -4 });
+    this._shadingArrays(geometry);
     const layers = [...this.layers.values()];
     const n = layers.length;
-    for (let k = 0; k < MAX_MESH_LAYERS; k++) geometry.deleteAttribute('seisLayer' + k);
-    layers.forEach((layer, k) => geometry.setAttribute('seisLayer' + k, new THREE.BufferAttribute(layer.values, 1)));
-    const lit = this.meta.lighting;
+    const lit = this.meta.lighting, flat = this._shading() === 'flat';
     const textured = this.meta.texture?.kind;
     if (this.texture) material.map = this.texture;
     if (!lit && !n && textured !== 'values') return material;
-    if (lit && !geometry.hasAttribute('normal')) geometry.computeVertexNormals();
     const direction = this.meta.dynamic_light ? 'seisHeadlight' : 'seisFixedLight';
     material.onBeforeCompile = (shader) => {
       if (lit) Object.assign(shader.uniforms, this.light, { seisSpecularOn: this.specularOn });
@@ -425,36 +547,37 @@ export class GeometryLayer {
       });
       if (textured === 'values') Object.assign(shader.uniforms, this.textureUniforms);
       let vertex = shader.vertexShader
-        .replace('#include <common>', '#include <common>\n' + (lit ? LIGHT_VERTEX : '') + layerVertex(n))
+        .replace('#include <common>', '#include <common>\n' + (lit ? LIGHT_VARYINGS(flat) : '') + layerVertex(n))
         .replace('#include <project_vertex>', '#include <project_vertex>\n' + layerVertexMain(n)
-          + (lit ? 'vSeisNormal = normalMatrix * normal;\nvSeisView = -mvPosition.xyz;' : ''));
+          + (lit ? (flat ? '' : 'vSeisNormal = normalMatrix * normal;\n') + 'vSeisView = -mvPosition.xyz;' : ''));
       let fragment = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\n' + (lit ? LIGHT_FRAGMENT : '') + layerFragment(n)
+        .replace('#include <common>', '#include <common>\n' + (lit ? LIGHT_VARYINGS(flat) + LIGHT_FRAGMENT : '') + layerFragment(n)
           + (textured === 'values' ? 'uniform vec2 seisTexRange, seisTexClim;\nuniform sampler2D seisTexLut;\n' : ''))
         .replace('#include <map_fragment>', textured === 'values' ? TEXTURE_VALUES : '#include <map_fragment>')
         .replace('#include <color_fragment>', '#include <color_fragment>\n' + layerApply(n));
       if (lit) fragment = fragment.replace('#include <colorspace_fragment>',
-        '#include <colorspace_fragment>\n' + lightApply(direction));
+        '#include <colorspace_fragment>\n' + lightApply(direction, flat));
       shader.vertexShader = vertex;
       shader.fragmentShader = fragment;
     };
-    material.customProgramCacheKey = () => `seis-${lit ? direction : 'unlit'}-${n}-${textured}`;
+    material.customProgramCacheKey = () => `seis-${lit ? direction : 'unlit'}-${flat ? 'flat-' : ''}${n}-${textured}`;
     return material;
   }
 
   style(patch, lut) {
-    const { lighting, dynamic_light } = this.meta;
+    const { dynamic_light } = this.meta, shading = this._shading();
     const { interp, ...rest } = patch;
     Object.assign(this.meta, rest);
     if (interp && this.meta.texture) this.meta.texture = { ...this.meta.texture, interp };
     if (!this.object) return;
-    if (this.object.isMesh && (lighting !== this.meta.lighting
+    if (this.object.isMesh && (shading !== this._shading()
         || (this.meta.lighting && dynamic_light !== this.meta.dynamic_light))) {
       this.object.material.dispose();
       this.object.material = this._meshMaterial(this.object.geometry);
     }
     const { material, geometry } = this.object;
-    const { color, opacity, size, visible, channels, clim, count } = this.meta;
+    const { color, opacity, size, visible, channels, clim } = this.meta;
+    const count = this.meta.per_face ? this.meta.triangles : this.meta.count;
     this.object.visible = visible;
     material.opacity = opacity;
     Object.assign(this.object.userData, { units: this.meta.units, size, width: this.meta.width,
@@ -491,22 +614,30 @@ export class GeometryLayer {
     }
     if ((lut && vertexValues) || (channels && !geometry.hasAttribute('color'))) {
       const width = lut ? 4 : channels;
-      const data = new Float32Array(count * width);
-      const rgb = new THREE.Color();
-      this.hasTranslucentColors = false;
-      for (let i = 0; i < count; i++) {
-        const value = this.values?.[i];
-        const j = lut ? Math.round(Math.min(1, Math.max(0, (value - clim[0]) / Math.max(clim[1] - clim[0], 1e-20))) * 255) * 4 : i * channels;
-        const source = lut ?? this.colors;
-        rgb.setRGB((source[j] ?? 0) / 255, (source[j + 1] ?? 0) / 255, (source[j + 2] ?? 0) / 255, THREE.SRGBColorSpace);
-        rgb.toArray(data, i * width);
+      let data = new Float32Array(count * width);
+      const source = lut ?? this.colors, { values } = this;
+      const low = clim?.[0], span = lut ? Math.max(clim[1] - low, 1e-20) : 1;
+      let translucent = false;
+      for (let i = 0, at = 0; i < count; i++, at += width) {
+        let j = i * channels, seen = true;
+        if (lut) {
+          const value = values[i];
+          if (Number.isNaN(value)) continue;  // not drawn
+          j = Math.round(Math.min(1, Math.max(0, (value - low) / span)) * 255) * 4;
+          seen = Number.isFinite(value);
+        }
+        data[at] = LINEAR[source[j]];
+        data[at + 1] = LINEAR[source[j + 1]];
+        data[at + 2] = LINEAR[source[j + 2]];
         if (width === 4) {
-          const alpha = lut && !Number.isFinite(value) ? 0 : source[j + 3] / 255;
-          data[i * width + 3] = alpha;
-          this.hasTranslucentColors ||= alpha > 0 && alpha < 1;
+          const alpha = seen ? source[j + 3] : 0;
+          data[at + 3] = alpha / 255;
+          translucent ||= alpha > 0 && alpha < 255;
         }
       }
+      this.hasTranslucentColors = translucent;
       if (this.object.isLines) this._lineColors(data, width);
+      else if (this.mesh) data = this._onCorners(data, width, this.meta.per_face);
       const previous = geometry.getAttribute('color');
       if (this.object.isLines) {
         // per-vertex colors live in the segment attributes
@@ -540,7 +671,7 @@ export class GeometryLayer {
   async _readLayer(meta, signal) {
     const [bytes, table] = await Promise.all([
       readGeometry(this.meta, signal, this.pane, () => {}, meta), fetchLut(meta.cmap)]);
-    const values = new Float32Array(bytes.buffer, 0, this.meta.count);
+    const values = new Float32Array(bytes.buffer, 0, bytes.length / 4);
     for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i])) values[i] = NO_VALUE;
     const lut = new THREE.DataTexture(table.slice(), 256, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
     lut.colorSpace = THREE.SRGBColorSpace;
@@ -564,7 +695,9 @@ export class GeometryLayer {
   // (three caches the program by its key, so this does not recompile for the same count).
   _syncLayerMeta() {
     this.meta.layers = [...this.layers.values()].map((layer) => layer.meta);
-    if (this.object?.isMesh) {
+    if (this.object?.isMesh && this.mesh && this.corners !== (!!this.meta.per_face || this.meta.layers.some((m) => m.per_face))) {
+      this._rebuildMesh(this.meta.values ? cachedLut(this.meta.cmap) : null, true);
+    } else if (this.object?.isMesh) {
       this.object.material.dispose();
       this.object.material = this._meshMaterial(this.object.geometry);
       this.style({});
@@ -642,21 +775,42 @@ export class GeometryLayer {
         }
       }
       if (!this.object) {  // unloaded: loading it again reads the latest version
-        Object.assign(this.meta, { version: this.latest.version, range: this.latest.range });
+        this._changed(this.latest);
         this.changed.clear();
       }
       for (const [part, version] of this.changed) if (version <= meta.version) this.changed.delete(part);
     }
   }
 
+  // what an update of arrays may change of the meta; the style is this page's own
+  _changed({ version, range, count, triangles, nbytes }) {
+    Object.assign(this.meta, { version, range, count, triangles, nbytes });
+  }
+
   async _replaceArrays(meta, parts) {
-    const { count, channels } = meta;
-    const nbytes = (part) => (part === 'texture' ? 4 * meta.texture.shape[0] * meta.texture.shape[1]
-      : count * ({ positions: 12, colors: channels, uv: 8 }[part] ?? 4));
+    const { count, channels, triangles } = meta;
+    const colored = meta.per_face ? triangles : count;
+    const nbytes = (part) => ({ positions: 12 * count, faces: 12 * triangles, colors: channels * colored,
+      values: 4 * colored, uv: 8 * count, texture: 4 * (meta.texture?.shape[0] * meta.texture?.shape[1]) }[part] ?? 4 * count);
     const read = await Promise.all(parts.map((name) =>
       readGeometry(meta, this.controller?.signal, this.pane, () => {}, null, { name, nbytes: nbytes(name) })));
     if (!this.object) return;
-    Object.assign(this.meta, { version: meta.version, range: meta.range });
+    this._changed(meta);
+    const lut = this.meta.values ? cachedLut(this.meta.cmap) ?? await fetchLut(this.meta.cmap) : null;
+    if (!this.object) return;
+    if (this.mesh && (parts.includes('faces') || (this.corners && (parts.includes('positions') || parts.includes('uv'))))) {
+      parts.forEach((name, k) => {
+        const { buffer } = read[k];
+        if (name === 'positions') this.mesh.positions = new Float32Array(buffer);
+        else if (name === 'faces') this.mesh.index = new Uint32Array(buffer);
+        else if (name === 'uv') this.mesh.uv = new Float32Array(buffer);
+        else if (name === 'values') this.values = new Float32Array(buffer);
+        else if (name === 'colors') this.colors = read[k];
+        else if (name === 'texture') this._setTexture(read[k]);
+      });
+      this._rebuildMesh(lut);
+      return;
+    }
     const geometry = this.object.geometry;
     parts.forEach((name, k) => {
       const bytes = read[k];
@@ -665,8 +819,7 @@ export class GeometryLayer {
         positions.array.set(new Float32Array(bytes.buffer, 0, count * 3));
         positions.needsUpdate = true;
         if (this.object.isLines) this._lineEnds();
-        if (geometry.hasAttribute('normal')) geometry.computeVertexNormals();
-        if (this.edgeLines) this._edges(true);
+        if (geometry.hasAttribute('normal')) this._normals(geometry);
         geometry.boundingBox = null;
         if (this.object.isLines) {
           new THREE.Box3().setFromBufferAttribute(positions).getBoundingSphere(geometry.boundingSphere);
@@ -674,7 +827,7 @@ export class GeometryLayer {
           geometry.computeBoundingSphere();
         }
       } else if (name === 'values') {
-        this.values.set(new Float32Array(bytes.buffer, 0, count));
+        this.values = new Float32Array(bytes.buffer);
       } else if (name === 'uv') {
         geometry.attributes.uv.array.set(new Float32Array(bytes.buffer, 0, count * 2));
         geometry.attributes.uv.needsUpdate = true;
@@ -688,7 +841,7 @@ export class GeometryLayer {
       }
     });
     if (parts.includes('values') || parts.includes('colors')) {
-      this.style({}, this.meta.values ? cachedLut(this.meta.cmap) ?? await fetchLut(this.meta.cmap) : null);
+      this.style({}, lut);
     }
   }
 
@@ -696,22 +849,32 @@ export class GeometryLayer {
   // so the faces (pulled forward themselves, see _meshMaterial) do not hide them.
   _edges(rebuild = false) {
     const want = this.meta.edges && !this.meta.wireframe;
-    if (this.edgeLines && (!want || rebuild)) {
+    if (this.edgeLines && !want) {
       this.object.remove(this.edgeLines);
       this.edgeLines.geometry.dispose();
       this.edgeLines.material.dispose();
       this.edgeLines = null;
     }
     if (!want) return;
-    if (!this.edgeLines) {
-      const material = new THREE.LineBasicMaterial();
-      material.onBeforeCompile = (shader) => {
-        shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>',
-          '#include <project_vertex>\ngl_Position.z -= 2e-5 * gl_Position.w;');
-      };
-      this.edgeLines = new THREE.LineSegments(new THREE.WireframeGeometry(this.object.geometry), material);
-      this.edgeLines.raycast = () => {};
-      this.object.add(this.edgeLines);
+    if (!this.edgeLines || rebuild) {
+      const { positions, index } = this.mesh;
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', this.corners ? new THREE.BufferAttribute(positions, 3)
+        : this.object.geometry.attributes.position);
+      geometry.setIndex(new THREE.BufferAttribute(triangleEdges(index, positions.length / 3), 1));
+      if (this.edgeLines) {
+        this.edgeLines.geometry.dispose();
+        this.edgeLines.geometry = geometry;
+      } else {
+        const material = new THREE.LineBasicMaterial();
+        material.onBeforeCompile = (shader) => {
+          shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>',
+            '#include <project_vertex>\ngl_Position.z -= 2e-5 * gl_Position.w;');
+        };
+        this.edgeLines = new THREE.LineSegments(geometry, material);
+        this.edgeLines.raycast = () => {};
+        this.object.add(this.edgeLines);
+      }
     }
     const material = this.edgeLines.material;
     material.color.copy(linearColor(this.meta.edge_color ?? [0.13, 0.13, 0.13]));
@@ -751,6 +914,6 @@ export class GeometryLayer {
     this.texture?.dispose();
     this.textureUniforms?.seisTexLut.value.dispose();
     this.texture = this.textureUniforms = this.textureValues = null;
-    this.values = this.colors = this.attributes = null;
+    this.values = this.colors = this.attributes = this.mesh = null;
   }
 }

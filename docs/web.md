@@ -77,9 +77,9 @@ Methods: `getState`, `updateScene(patch, {missing, origin})`, `send(message)` (t
 (the `view_id` changes on a reconnect; `connection` holds the current one), `destroy`.
 `updateScene` changes this page only (the server's `update_scene` changes every page).
 Options: `pane`, `controls` (false hides Settings and turns off the z, f and d keys), `sections` (Settings sections to show:
-`view`, `slices`, `axes`, `clip`, `volume`, `layers`, `geometry`, `colorbar`, `export`, `details`,
-`shortcuts`), `keyboard`
-(false leaves all keys to the host page). `Viewer.embed_url(base_url, pane=...)` builds the address
+`layers`, `slices`, `geometry`, `view`, `clip`, `volume`, `colorbar`, `axes`, `export`, `shortcuts`,
+`details`; clipping and volume rendering are in the section View), `keyboard`
+(false leaves all keys to the host page), `credit` (false removes the "Powered by geovox" link). `Viewer.embed_url(base_url, pane=...)` builds the address
 in Python. A plain iframe
 (`/embed.html?controls=0&sections=layers&keyboard=0`) also works. Cross-origin hosts must be
 allowed with `embed_origins=[...]` / `--embed-origin`. `linkViews([a, b], {camera, slices, from})`

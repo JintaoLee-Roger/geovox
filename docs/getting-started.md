@@ -1,6 +1,6 @@
 # Getting started
 
 ```{include} ../README.md
-:start-after: deepest support.
+:start-after: "<!-- getting-started -->"
 :end-before: "## Documentation"
 ```

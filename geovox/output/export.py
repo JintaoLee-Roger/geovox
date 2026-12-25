@@ -2,7 +2,8 @@
 
 The file is the viewer page with the data it asks for: what the server sends (first message,
 slices, meshes, colormaps) is stored in it, and ``web/offline.js`` answers the page's requests
-from there. The page code is the served one, so what is shown is the same.
+from there. The page code is the served one, so what is shown is the same. ``shared`` moves the
+data to files that several pages use.
 """
 
 import base64
@@ -18,7 +19,7 @@ from ..core import fields
 from ..server.live import kept_patch, merge_patch
 from ..server.protocol import WEB_DIR, frame, init_message, lut_frames, page_title
 
-MODULES = ('app.js', 'viewer.js', 'camera.js', 'shaders.js', 'scene.js', 'geometry.js', 'protocol.js', 'colorbar.js', 'axes.js',
+MODULES = ('app.js', 'viewer.js', 'camera.js', 'shaders.js', 'scene.js', 'volume.js', 'geometry.js', 'protocol.js', 'colorbar.js', 'axes.js', 'figure.js',
            'vendor/three.module.js', 'vendor/three.core.js')
 POSITION_STEP = 0.02      # largest step of compact mesh positions, in samples
 VALUE_STEP = 1 / 2000     # largest step of compact mesh values, as a fraction of the clim
@@ -74,11 +75,13 @@ def _geometry(asset, compact, position_step):
     if count:
         faces = np.frombuffer(payload, '<u4', count * corners, at).reshape(-1, corners)
         at += faces.nbytes
-        if compact:  # in the order of their vertices: small differences, the same triangles
+        if compact and not asset.per_face():  # in the order of their vertices: small differences, the same triangles
             faces = np.take_along_axis(faces, (faces.argmin(axis=1)[:, None] + np.arange(3)) % 3, axis=1)
             faces = faces[np.lexsort(faces.T[::-1])]
         out.integers(faces.reshape(-1, 1))
-    for name, (start, stop) in list(parts.items())[1:]:
+    for name, (start, stop) in parts.items():
+        if name in ('positions', 'faces', 'segments'):
+            continue
         if start > at:
             out.raw(payload[at:start])  # padding
         image = name == 'texture' and meta['texture']['kind'] == 'image'
@@ -127,13 +130,16 @@ def _colormap_names(patch):
 
 
 def _slice_frame(viewer, layers, axis, index, bits):
-    parts = []
+    parts, scales = [], []
     for layer in layers:
+        codes = layer.codes
         written = viewer.overrides.get((layer.name, axis, index))
         plane = layer.slice(axis, index) if written is None else written
-        parts.append((layer.id, *layer.encode(plane, dtype=layer.wire_dtype(plane, f2=bits == 16))))
+        parts.append((layer.id, *codes.encode(plane, dtype=codes.wire_dtype(plane, f2=bits == 16))))
+        scales.append(codes.scale)
     header = dict(type='slice', axis=axis, index=index, stage='full', factor=1, row0=0,
-                  rows_total=parts[0][1].shape[0], final=True, window=None, read_ms=0)
+                  rows_total=parts[0][1].shape[0], final=True, window=None, read_ms=0,
+                  q=scales)
     return frame(header, parts, level=6, gain=1)
 
 
@@ -145,7 +151,7 @@ def build_html(viewer, slices=None, *, scene=None, bits=8, compact=True, missing
     patch = dict(kept_patch(viewer))
     if scene:
         patch = merge_patch(patch, fields.validate(viewer, scene, missing=missing)[0])
-    patch.pop('volume', None)  # rendered from the preview, which is not in the file
+    patch.pop('volume', None)  # needs every sample: only the slices are in the file
     moved = {s['id']: s['index'] for s in patch.get('slices', ()) if 'index' in s}
     pos = [int(moved.get(i, p)) for i, p in zip(viewer.slice_ids, viewer.pos)]
     stops = _stops(viewer, slices, pos)
@@ -154,7 +160,8 @@ def build_html(viewer, slices=None, *, scene=None, bits=8, compact=True, missing
     init = init_message(viewer, 'export', 'main', viewer)
     init.update(pos=pos, stops=stops, comparison=False, pick_events=False, change_events=False,
                 scene_base=None, scene_log=[(1, patch)] if patch else [], revision=1,
-                view=dict(init['view'], remember_view=False), preview_factors=[1])
+                view=dict(init['view'], remember_view=False, volume={}), preview_factors=[1])
+    init['layers'] = [dict(layer, preview=True) for layer in init['layers']]
 
     data = {f'lut/{i}': f for i, f in enumerate(f for layer in layers for f in lut_frames(viewer, layer))}
     for layer in layers:  # one empty sample in place of the preview: slices show once they are read

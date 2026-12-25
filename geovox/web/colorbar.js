@@ -11,6 +11,10 @@ const GAP = 4;       // tick to label
 const FONT = 12;     // tick labels
 const TITLE = 13;    // title
 const CLASS = 28;    // height of one class, at most
+const PAD = 2;       // around everything
+const ABOVE = TITLE + 16;               // the title and the space below it
+const BELOW = FONT / 2 + PAD + 1;       // half a tick label
+export const COLORBAR_EXTRA = ABOVE + BELOW;  // height of the canvas beyond the bar
 const FAMILY = 'system-ui, -apple-system, "Segoe UI", sans-serif';
 
 // What the chosen colorbar shows: { name, clim, rgba, classes } or null.
@@ -54,18 +58,18 @@ function ticks(lo, hi, height) {
 }
 
 function formatter(step) {
-  const decimals = Math.max(0, Math.ceil(-Math.log10(step) - 1e-9));
+  let decimals = Math.max(0, Math.ceil(-Math.log10(step) - 1e-9));
+  if (Math.abs(+step.toFixed(decimals) - step) > step * 1e-6) decimals++;  // a step of 2.5, 0.25, …
   return (v) => {
     const s = (Math.abs(v) < step * 1e-6 ? 0 : v).toFixed(decimals);
     return s.startsWith('-') ? '−' + s.slice(1) : s;
   };
 }
 
-// Draw `item` into `canvas` for a bar `height` CSS px tall; returns { titleSpace, height } (CSS px
-// above the bar; of the bar) so the caller can center the bar itself. With named classes: one box
-// per class, the lowest value at the bottom; the bar is shorter when there are few.
-export function drawColorbar(canvas, item, { height, dpr = 1, ink = '#222', halo = null }) {
-  const ctx = canvas.getContext('2d');
+// Where everything of the colorbar goes, in CSS px, for a bar `height` tall; ctx measures the text.
+// With named classes: one box per class, the lowest value at the bottom; the bar is shorter when
+// there are few. labels: { s: text, at: 0 (bottom of the bar) to 1 }.
+function layout(ctx, item, height, family) {
   const { classes, clim: [lo, hi] } = item;
   const maxText = 180;
   const fit = (s) => {
@@ -73,8 +77,8 @@ export function drawColorbar(canvas, item, { height, dpr = 1, ink = '#222', halo
     while (out.length > 1 && ctx.measureText(out).width > maxText) out = out.slice(0, out.endsWith('…') ? -2 : -1) + '…';
     return out;
   };
-  ctx.font = `${FONT}px ${FAMILY}`;
-  let labels;  // s: text, at: 0 (bottom of the bar) to 1
+  ctx.font = `${FONT}px ${family}`;
+  let labels;
   if (classes) {
     height = Math.min(height, classes.length * CLASS);
     const every = Math.ceil((FONT + 2) * classes.length / height);  // more classes than lines of text
@@ -85,13 +89,19 @@ export function drawColorbar(canvas, item, { height, dpr = 1, ink = '#222', halo
     labels = values.map((v) => ({ s: fmt(v), at: hi > lo ? (v - lo) / (hi - lo) : 0.5 }));
   }
   const labelWidth = Math.max(...labels.map((l) => ctx.measureText(l.s).width));
-  ctx.font = `${TITLE}px ${FAMILY}`;
+  ctx.font = `${TITLE}px ${family}`;
   const title = fit(item.name);
-  const titleWidth = ctx.measureText(title).width;
-  const pad = 2;
-  const titleSpace = TITLE + 16;
-  const width = Math.ceil(Math.max(BAR + TICK + GAP + labelWidth, titleWidth) + 2 * pad);
-  const total = Math.ceil(titleSpace + height + FONT / 2 + pad + 1);
+  return { labels, title, height, width: Math.ceil(Math.max(BAR + TICK + GAP + labelWidth, ctx.measureText(title).width) + 2 * PAD),
+    total: Math.ceil(ABOVE + height + BELOW) };
+}
+
+// Draw `item` into `canvas` for a bar `height` CSS px tall; returns { titleSpace, height } (CSS px
+// above the bar; of the bar) so the caller can center the bar itself.
+export function drawColorbar(canvas, item, { height: wanted, dpr = 1, ink = '#222', halo = null }) {
+  const ctx = canvas.getContext('2d');
+  const { classes } = item;
+  const { labels, title, height, width, total } = layout(ctx, item, wanted, FAMILY);
+  const pad = PAD, titleSpace = ABOVE;
   canvas.width = Math.round(width * dpr);
   canvas.height = Math.round(total * dpr);
   canvas.style.width = width + 'px';
@@ -155,4 +165,36 @@ export function drawColorbar(canvas, item, { height, dpr = 1, ink = '#222', halo
     text(s, x0 + w + px(TICK + GAP), y);
   }
   return { titleSpace, height };
+}
+
+// The colorbar written into a Recorder (figure.js), for a PDF. place({width, height}): its top
+// left corner, in CSS px. Returns its size.
+export function recordColorbar(ctx, item, { height: wanted, ink = '#222222' }, place) {
+  const { classes, rgba } = item;
+  const { labels, title, height, width, total } = layout(ctx, item, wanted, 'Arial');
+  const size = { width, height: total }, corner = place(size);
+  const x = corner.x + PAD, y = corner.y + ABOVE;
+  Object.assign(ctx, { fillStyle: ink, strokeStyle: ink, lineWidth: 1, globalAlpha: 1, textAlign: 'left', textBaseline: 'alphabetic' });
+  const color = (i) => [...rgba.subarray(i * 4, i * 4 + 4)];
+  ctx.ramp(x, y, BAR, height, classes ? classes.map(([v]) => color(lutEntry(item, v))).reverse()
+    : Array.from({ length: 256 }, (_, i) => color(255 - i)));
+  ctx.beginPath();
+  ctx.rect(x, y, BAR, height);
+  if (classes) {
+    for (let i = 1; i < classes.length; i++) {
+      ctx.moveTo(x, y + i / classes.length * height);
+      ctx.lineTo(x + BAR, y + i / classes.length * height);
+    }
+  } else {
+    for (const { at } of labels) {
+      ctx.moveTo(x + BAR, y + (1 - at) * height);
+      ctx.lineTo(x + BAR + TICK, y + (1 - at) * height);
+    }
+  }
+  ctx.stroke();
+  ctx.font = `${TITLE}px Arial`;
+  ctx.fillText(title, x, y - 12);
+  ctx.font = `${FONT}px Arial`;
+  for (const { s, at } of labels) ctx.fillText(s, x + BAR + TICK + GAP, y + (1 - at) * height + 0.36 * FONT);
+  return size;
 }

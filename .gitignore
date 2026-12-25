@@ -26,3 +26,4 @@ out/
 /examples/gallery.py
 # pictures, exported scenes and data are kept in another repository
 /docs/_static/
+/docs/_gallery/

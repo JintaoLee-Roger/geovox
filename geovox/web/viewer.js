@@ -9,9 +9,10 @@ import { decodeValue } from './protocol.js';
 import { Axes } from './axes.js';
 import { Turntable } from './camera.js';
 import {
-  CLIP_DEFAULTS, EDL_FRAGMENT, MAX_CLIP, OIT_FRAGMENT, VERT, VOLUME_DEFAULTS, VOLUME_FRAGMENT, VOLUME_VERTEX, fragShader,
+  CLIP_DEFAULTS, EDL_FRAGMENT, MAX_CLIP, OIT_FRAGMENT, VERT, fragShader,
 } from './shaders.js';
-import { markPixels, oitReady } from './geometry.js';
+import { VolumeRendering } from './volume.js';
+import { lineObject, markPixels, oitReady } from './geometry.js';
 
 const otherAxes = (axis) => [0, 1, 2].filter((a) => a !== axis);
 
@@ -66,12 +67,49 @@ const PLACEHOLDER_3D = (() => {
 })();
 const isPlaceholder = (t) => t === PLACEHOLDER || t === PLACEHOLDER_3D;
 
+// what a texture holds where nothing was read yet: no value
+function blank(dtype, array) {
+  if (dtype === 'f2' || dtype === 'q2') array.fill(0x7e00);
+  else if (dataType(dtype) === THREE.FloatType) array.fill(NaN);
+  return array;
+}
+
+// Enlarge a decimated plane to `rows` x `cols`: the nearest of its samples, `ratio` of the
+// samples wanted for one of those there are.
+function enlarge(from, [h, w], to, rows, cols, ratio, ch) {
+  const at = Int32Array.from({ length: cols }, (_, c) => Math.min(w - 1, Math.round(c / ratio)) * ch);
+  let last = -1;
+  for (let r = 0; r < rows; r++) {
+    const row = Math.min(h - 1, Math.round(r / ratio)), start = r * cols * ch;
+    if (row === last) {
+      to.copyWithin(start, start - cols * ch, start);
+      continue;
+    }
+    last = row;
+    const base = row * w * ch;
+    if (ch === 1) for (let c = 0; c < cols; c++) to[start + c] = from[base + at[c]];
+    else for (let c = 0; c < cols; c++) for (let i = 0; i < ch; i++) to[start + c * ch + i] = from[base + at[c] + i];
+  }
+}
+
+// How many samples of a slice of [rows, cols] are there; read: [whole lines, next, upto, 1 rows / 2 columns]
+const amount = ([full, next, upto, by], [rows, cols]) => full * (by === 1 ? cols : rows) + (next - full) * upto;
+
+// ms between the slices requested by a full-resolution drag: at most 30 per second, however
+// many events the mouse sends and however fast the server answers
+const LIVE_INTERVAL = 1000 / 30;
+// ms that a plane dragged in full resolution keeps its last complete slice while the one of its
+// place is on the way (twice the time between two slices, within these); then the preview shows
+const STAND_IN = [200, 500];
+
 // ------------------------------------------------------------ the viewer
 export class GeovoxViewer {
-  constructor(canvas, init, { onSliceSettle, onProbe, onPosChange, onRegionChange, keyboard = true, displayKeys = true } = {}) {
+  constructor(canvas, init, { onSliceSettle, onSliceLeave, onProbe, onPosChange, onRegionChange, keyboard = true, displayKeys = true } = {}) {
     this.canvas = canvas;
     this.shape = init.shape;
-    this.pshape = [1, 1, 1];  // set by preview frames
+    this.previews = { base: null, region: null };  // {stride, origin, shape, parts} each, see setPreview
+    // those of the preview the slices use
+    this.pshape = [1, 1, 1];
     this.stride = 1;
     this.porigin = [0, 0, 0];  // sample of the preview's first value: the preview covers a region
     this.layers = init.layers.map((l) => ({ ...l }));
@@ -83,7 +121,8 @@ export class GeovoxViewer {
     this.view = init.view;
     this.probeEnabled = this.view.show_probe ?? false;
     this.showPick = this.view.show_pick ?? true;
-    this.onSliceSettle = onSliceSettle ?? (() => {});
+    this.onSliceSettle = onSliceSettle ?? (() => {});  // read a slice: returns the number of the request
+    this.onSliceLeave = onSliceLeave ?? (() => {});    // stop reading it: the plane has left
     this.onProbe = onProbe ?? (() => {});
     this.onPosChange = onPosChange ?? (() => {});  // any plane move (panel display)
     this.onRegionChange = onRegionChange;  // the clip box changed what is read (previews)
@@ -95,14 +134,15 @@ export class GeovoxViewer {
     this.dragMode = this.view.drag_mode ?? false;
     this.axisScales = (init.view.axis_scales ?? [1, 1, 1]).slice();
     this.dirty = true;
-    this.preview = [];                      // per layer: {array, dtype}
+    this.preview = [];                      // per layer: {array, dtype, q}
+    this.lastRequest = 0;
     this.full = this.sliceAxes.map(() => ({}));
-    this.staging = this.sliceAxes.map(() => null);
+    this.loads = this.sliceAxes.map(() => this._newLoad());
     this.refineTimer = null;
     this.settleTimers = this.sliceAxes.map(() => null);
-    // full-resolution dragging: the plane moves only when its full slice has arrived,
-    // with one request per slice in flight (liveWait) toward the latest position (liveTarget)
     this.fullResDrag = this.view.full_res_drag ?? false;
+    // an exported page: a plane moves once its slice has arrived, with one request per slice in
+    // flight (liveWait) toward the latest position (liveTarget)
     this.liveWait = this.sliceAxes.map(() => null);
     this.liveTarget = this.sliceAxes.map(() => null);
     this.selectedAxis = this.view.selected_axis ?? 2;
@@ -113,7 +153,7 @@ export class GeovoxViewer {
     r.setClearColor(new THREE.Color(this.view.bg ?? '#ffffff'), 1);
     r.localClippingEnabled = true;
     this.clip = { ...CLIP_DEFAULTS };
-    this.volumeRender = { ...VOLUME_DEFAULTS };
+    this.volume = new VolumeRendering(this, this.view.volume, init.pane, init.view_id);
     this.edlStrength = this.view.interaction?.edl_strength ?? 1;
     this.clipLocal = [];   // the clip planes in sample indices
     this.clipPlanes = [];  // the same in world space, set before each frame
@@ -167,9 +207,12 @@ export class GeovoxViewer {
     // perf: rendered frames/s and render-call cost, reported once per second
     const perf = { frames: 0, cpu: 0, t: performance.now() };
     const loop = (now) => {
-      if (this.dirty && !this.holdFrames) {  // held: the old picture stays until a batch has loaded
+      const drawing = this.dirty && !this.holdFrames;  // held: the old picture stays until a batch has loaded
+      this.volume.pace(now, drawing);
+      if (drawing) {
         const t0 = performance.now();
         this.render();
+        this.volume.coarser = 1;  // for a picture that is saved between frames
         perf.cpu += performance.now() - t0;
         perf.frames++;
         this.dirty = false;
@@ -203,11 +246,17 @@ export class GeovoxViewer {
     if (local.length !== this.clipLocal.length) this.clipPlanes = local.map(() => new THREE.Plane());
     this.clipLocal = local;
     this.dirty = true;
-    const key = `${this.regionBox()}|${this._slicesInRegion()}`;
+    this._choosePreview();
+    this._checkRegion();
+  }
+
+  // The part that is shown changed: slices whose window changed and the preview are read
+  // again once it settles.
+  _checkRegion() {
+    const key = `${this.regionBox()}|${this.shownBox()}|${this._slicesInRegion()}`;
     if (this.regionKey === undefined) this.regionKey = key;  // the first clip: read from the start
     else if (this.layers.length && key !== this.regionKey) {
       this.regionKey = key;
-      // slices whose window changed and the preview are read again once the region settles
       clearTimeout(this.regionTimer);
       this.regionTimer = setTimeout(() => {
         this.regionTimer = null;
@@ -246,11 +295,17 @@ export class GeovoxViewer {
     this._applyClip();
     this.meshLight.seisFixedLight.value.copy(this.fixedLightWorld).transformDirection(this.camera.matrixWorldInverse);
     this.axes?.update();
+    this._renderScene();
+    this.axes?.draw();
+    this.onRender?.();
+  }
+
+  _renderScene() {
     // translucent points, lines and meshes blend per pixel (sorted as whole objects only where
     // the browser cannot render to float targets)
     const translucent = this._oitSupported() ? this._translucent() : [];
     const edl = this._edlPoints();
-    const volume = this._volumeMesh();
+    const volume = this.volume.visible();
     if (!translucent.length && !edl.length && !volume) this.renderer.render(this.scene, this.camera);
     else {
       // translucent objects on layer 1, eye-dome-lit points on layer 2: drawn in passes of their own
@@ -261,7 +316,7 @@ export class GeovoxViewer {
       this.renderer.autoClear = false;
       try {
         if (edl.length) this._renderEdl();
-        if (volume) this._renderVolume(volume);
+        if (volume) this._renderVolume();
         if (translucent.length) this._renderBlended();
       } finally {
         this.renderer.autoClear = autoClear;
@@ -270,8 +325,101 @@ export class GeovoxViewer {
         for (const o of [...translucent, ...edl]) o.layers.set(0);
       }
     }
-    this.axes?.draw();
-    this.onRender?.();
+  }
+
+  // The 3D scene as it is now, without text and without the grid of the axes, on a transparent
+  // canvas: `crop` ({x, y, width, height} in CSS px of the view) at `scale` pixels per CSS px,
+  // whatever the size of the page. Call it after render(): it uses that frame's axes and clip.
+  // Drawn in tiles, larger than asked for where the slices have more samples than pixels.
+  picture(crop, scale) {
+    const r = this.renderer, W = this.canvas.clientWidth, H = this.canvas.clientHeight;
+    const out = document.createElement('canvas');
+    out.width = Math.round(crop.width * scale);
+    out.height = Math.round(crop.height * scale);
+    const context = out.getContext('2d');
+    context.imageSmoothingQuality = 'high';
+    const smooth = this._oversampling(scale, out.width * out.height), k = scale * smooth;
+    // points are drawn only where their center is in the tile: tiles overlap by half a point
+    let margin = 4;
+    this.geometryGroup.traverseVisible((o) => { if (o.isPoints) margin = o.material.sizeAttenuation ? 256 : Math.max(margin, o.userData.size * k); });
+    margin = Math.min(256, Math.ceil(margin / smooth)) * smooth;
+    const inner = Math.floor((Math.min(2048, r.capabilities.maxTextureSize) - 2 * margin) / smooth);  // in pixels of `out`
+    const size = inner * smooth + 2 * margin;
+    const grid = this.axes?.grid, gridShown = grid?.visible, alpha = r.getClearAlpha(), ratio = r.getPixelRatio();
+    const lineWidth = this.shared.uLineWidth.value;
+    const thick = this._thickLines();
+    try {
+      if (grid) grid.visible = false;
+      r.setClearAlpha(0);
+      r.setDrawingBufferSize((size + 0.01) / k, (size + 0.01) / k, k);
+      this.shared.uLineWidth.value = lineWidth * k / ratio;
+      for (let y = 0; y < out.height; y += inner) {
+        for (let x = 0; x < out.width; x += inner) {
+          this.camera.setViewOffset(W * k, H * k, crop.x * k + x * smooth - margin, crop.y * k + y * smooth - margin, size, size);
+          this._renderScene();
+          context.drawImage(this.canvas, margin, margin, inner * smooth, inner * smooth, x, y, inner, inner);
+        }
+      }
+    } finally {
+      thick.forEach(({ line, thin }) => {
+        thin.visible = true;
+        thin.parent.remove(line);
+        line.geometry.dispose();
+        line.material.dispose();
+      });
+      if (grid) grid.visible = gridShown;
+      this.shared.uLineWidth.value = lineWidth;
+      this.camera.clearViewOffset();
+      this.camera.aspect = W / H;
+      this.camera.updateProjectionMatrix();
+      r.setClearAlpha(alpha);
+      r.setPixelRatio(ratio);
+      r.setSize(W, H, false);
+      this.render();  // the page's own frame again
+      this.dirty = false;
+    }
+    return out;
+  }
+
+  // GL lines are one pixel wide at any size: too thin in a large picture. The box frame, the
+  // slice outlines and the mesh edges as lines one CSS pixel wide instead.
+  _thickLines() {
+    const found = [];
+    this.scene.traverseVisible((o) => {
+      if ((o.isLineSegments || o.isLineLoop) && o !== this.axes?.grid && (o.geometry.index ?? o.geometry.attributes.position).count < 4e6) found.push(o);
+    });
+    return found.map((thin) => {
+      const n = thin.geometry.attributes.position.count;
+      const segments = thin.geometry.index?.array ?? new Uint32Array(thin.isLineLoop ? 2 * n : n);
+      if (!thin.geometry.index) for (let i = 0; i < segments.length; i++) segments[i] = thin.isLineLoop ? ((i + 1) >> 1) % n : i;
+      const line = lineObject(new Float32Array(thin.geometry.attributes.position.array), segments);
+      const { transparent, opacity, depthWrite, clippingPlanes } = thin.material;
+      Object.assign(line.material, { transparent, depthWrite, clippingPlanes });
+      if (thin.parent !== this.axes?.root) Object.assign(line.material, { polygonOffset: true, polygonOffsetUnits: -200 });
+      line.material.color.copy(thin.material.color);
+      line.material.uniforms.opacity.value = opacity;
+      line.userData.width = 1;
+      line.renderOrder = thin.renderOrder;
+      thin.parent.add(line);
+      thin.visible = false;
+      return { line, thin };
+    });
+  }
+
+  // How many times larger to draw a picture before reducing it: slices with more samples than
+  // pixels would show broken reflectors, since only one sample per pixel is looked up.
+  _oversampling(scale, pixels) {
+    if (this.volume.visible()) return 1;  // costly to draw
+    let wire = false;  // its lines are one pixel wide at any size: reducing would fade them
+    this.geometryGroup.traverseVisible((o) => { wire ||= !!o.material?.wireframe; });
+    if (wire) return 1;
+    let most = 1;
+    this.meshes.forEach((mesh, slot) => {
+      if (!mesh.visible || this.sliceOutside(slot)) return;
+      const samples = this._samplesPerPixel(slot);
+      most = Math.max(most, samples ? Math.max(...samples) / scale / (this.full[slot].factor || 1) : 2);
+    });
+    return Math.max(1, Math.min(4, Math.ceil(most), Math.floor(Math.sqrt(3e8 / pixels))));
   }
 
   _oitSupported() {
@@ -289,83 +437,13 @@ export class GeovoxViewer {
     return out;
   }
 
-  // patch: VOLUME_DEFAULTS fields
-  setVolumeRender(patch) {
-    Object.assign(this.volumeRender, patch);
-    this.dirty = true;
-  }
-
-  // the layer rendered (null: the base); -1: it does not exist, so nothing is drawn
-  _volumeLayer() {
-    const name = this.volumeRender.layer;
-    return name == null ? 0 : this.layers.findIndex((l) => l.name === name);
-  }
-
-  // The volume rendering box (layer 3, drawn in a pass of its own), if it is on; null else.
-  _volumeMesh() {
-    const o = this.volumeRender;
-    const k = this._volumeLayer();
-    if (!o.enabled || k < 0 || !this.layers.length || isPlaceholder(this.shared[`uPrev${k}`]?.value)) {
-      if (this.volumeBox) this.volumeBox.visible = false;
-      return null;
-    }
-    if (!this.volumeBox) {
-      const material = new THREE.ShaderMaterial({
-        glslVersion: THREE.GLSL3, vertexShader: VOLUME_VERTEX, fragmentShader: VOLUME_FRAGMENT,
-        side: THREE.BackSide, transparent: true, depthTest: false, depthWrite: false,
-        uniforms: {
-          uVol: { value: null }, uMode: { value: 0 }, uHoles: { value: false }, uQ: { value: new THREE.Vector2() }, uClim: { value: new THREE.Vector2() },
-          uRamp: { value: new THREE.Vector2() }, uLut: { value: null }, uShape: { value: new THREE.Vector3(...this.shape) },
-          uPShape: this.shared.uPShape, uPOrigin: this.shared.uPOrigin, uStride: this.shared.uStride,
-          uCam: { value: new THREE.Vector3() },
-          uStep: { value: 1 }, uDensity: { value: 0.1 }, uSym: { value: false }, uInvert: { value: false },
-          uDepth: { value: null }, uViewport: { value: new THREE.Vector2() }, uLocalToView: { value: new THREE.Matrix4() },
-          uNear: { value: 1 }, uFar: { value: 100 },
-          uClip: { value: Array.from({ length: MAX_CLIP }, () => new THREE.Vector4()) }, uClipCount: { value: 0 },
-        },
-      });
-      const [nx, ny, nz] = this.shape;
-      const geometry = new THREE.BoxGeometry(nx, ny, nz).translate((nx - 1) / 2, (ny - 1) / 2, (nz - 1) / 2);
-      this.volumeBox = new THREE.Mesh(geometry, material);
-      this.volumeBox.frustumCulled = false;
-      this.volumeBox.layers.set(3);
-      this.group.add(this.volumeBox);
-    }
-    this.volumeBox.visible = true;
-    return this.volumeBox;
-  }
-
   // Volume rendering over the canvas: the depth of what is drawn (layers 0, 2) first.
-  _renderVolume(box) {
-    const r = this.renderer, o = this.volumeRender;
-    const k = this._volumeLayer();
+  _renderVolume() {
     const target = this._target('volumeTarget', { type: THREE.UnsignedByteType, format: THREE.RGBAFormat });
-    r.setRenderTarget(target);
+    this.renderer.setRenderTarget(target);
     this._depthOf([0, 2], 0x000000, 0);
-    r.setRenderTarget(null);
-    const u = box.material.uniforms, s = this.shared;
-    u.uVol.value = s[`uPrev${k}`].value;
-    u.uMode.value = s[`uPrevMode${k}`].value;
-    u.uHoles.value = s[`uPrevHoles${k}`].value;
-    u.uQ.value.copy(s[`uQ${k}`].value);
-    u.uClim.value.copy(s[`uClim${k}`].value);
-    u.uLut.value = this.lutTex[k].find((t) => !isPlaceholder(t)) ?? this.lutTex[k][0];
-    u.uRamp.value.set(...o.opacity);
-    u.uSym.value = o.symmetric;
-    u.uInvert.value = o.invert;
-    u.uDensity.value = o.density;
-    u.uStep.value = this.shared.uStride.value / o.steps;
-    this.group.updateMatrixWorld();
-    u.uCam.value.copy(this.group.worldToLocal(this.camera.position.clone()));
-    u.uLocalToView.value.multiplyMatrices(this.camera.matrixWorldInverse, this.group.matrixWorld);
-    u.uDepth.value = target.depthTexture;
-    r.getDrawingBufferSize(u.uViewport.value);
-    u.uNear.value = this.camera.near;
-    u.uFar.value = this.camera.far;
-    u.uClipCount.value = Math.min(this.clipLocal.length, MAX_CLIP);
-    this.clipLocal.slice(0, MAX_CLIP).forEach((plane, i) => u.uClip.value[i].set(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant));
-    this.camera.layers.set(3);
-    r.render(this.scene, this.camera);
+    this.renderer.setRenderTarget(null);
+    this.volume.render(target.depthTexture);
   }
 
   // the visible opaque point sets with eye-dome lighting (meta.edl)
@@ -592,6 +670,7 @@ export class GeovoxViewer {
       uSliceVisible: { value: Float32Array.from(this.sliceAxes, (axis, slot) =>
         this.view.slice_visible?.[axis] === false || this.hiddenSlices.has(this.sliceIds[slot]) ? 0 : 1) },
       uShowLines: { value: this.view.intersection_lines ?? true },
+      uWaiting: { value: false },
       uLineWidth: { value: this.view.line_width ?? 1.5 },
       uLineColor: { value: new THREE.Color(this.view.line_color ?? '#ffffff') },
       uBg: { value: new THREE.Vector3(...new THREE.Color(this.view.bg ?? '#ffffff').convertLinearToSRGB().toArray()) },
@@ -601,12 +680,14 @@ export class GeovoxViewer {
     this.lutData = this.layers.map(() => [null, null, null]);  // CPU copies, for the colorbar
     const frag = fragShader(this.layers, this.sliceAxes);
     this.materials = this.sliceAxes.map((_, slot) => this._sliceMaterial(slot, frag));
+    this._choosePreview();
   }
 
   _layerUniforms(l, k) {
     Object.assign(this.shared, {
       [`uPrev${k}`]: { value: PLACEHOLDER_3D },
-      [`uQ${k}`]: { value: new THREE.Vector2(l.qlo, l.qscale) },
+      [`uPrevOn${k}`]: { value: false },
+      [`uPrevQ${k}`]: { value: new THREE.Vector2(l.qlo, l.qscale) },
       [`uPrevMode${k}`]: { value: 0 },
       [`uPrevHoles${k}`]: { value: false },
       [`uClim${k}`]: { value: new THREE.Vector2(...l.clim) },
@@ -633,31 +714,31 @@ export class GeovoxViewer {
     const shader = fragShader(this.layers, this.sliceAxes);
     this.materials.forEach((m, slot) => {
       for (const key of Object.keys(this.shared)) m.uniforms[key] ??= this.shared[key];
-      m.uniforms[`uFull${k}`] = { value: PLACEHOLDER };
-      m.uniforms[`uFullMode${k}`] = { value: 0 };
-      m.uniforms[`uFullHoles${k}`] = { value: false };
+      Object.assign(m.uniforms, this._fullUniforms(k));
       m.uniforms[`uLut${k}`] = { value: this.lutTex[k][this.sliceAxes[slot]] };
       m.fragmentShader = shader;
       m.needsUpdate = true;
     });
-    this._refetchSlices();
+    this._choosePreview();
+    for (const slot of this.meshes.keys()) this._requestMissing(slot);
+    this.dirty = true;
   }
 
   // The layer list changed in another way (a layer removed): layers are rebuilt in place,
   // keeping the camera and slices. Previews and colormaps arrive again.
   resetLayers(metas) {
     for (const k of this.layers.keys()) {
-      const prev = this.shared[`uPrev${k}`]?.value;
-      if (prev && !isPlaceholder(prev)) prev.dispose();
-      for (const key of ['uPrev', 'uQ', 'uPrevMode', 'uPrevHoles', 'uClim', 'uAlpha', 'uExcpt', 'uVis']) delete this.shared[key + k];
+      for (const key of ['uPrev', 'uPrevOn', 'uPrevQ', 'uPrevMode', 'uPrevHoles', 'uClim', 'uAlpha', 'uExcpt', 'uVis']) delete this.shared[key + k];
     }
     for (const textures of this.lutTex) for (const t of new Set(textures)) if (t !== PLACEHOLDER) t.dispose();
     this.layers = metas.map((l) => ({ ...l }));
     this.layers.forEach((l, k) => this._layerUniforms(l, k));
     this.lutTex = this.layers.map(() => [PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
     this.lutData = this.layers.map(() => [null, null, null]);
+    this._dropPreview('base');
+    this._dropPreview('region');
     this.preview = [];
-    this.previewStaging = null;
+    this._choosePreview();
     const frag = fragShader(this.layers, this.sliceAxes);
     const old = this.materials;
     this.materials = this.sliceAxes.map((_, slot) => this._sliceMaterial(slot, frag));
@@ -671,14 +752,74 @@ export class GeovoxViewer {
     this._refetchSlices();
   }
 
+  // everything again: what was asked for before does not count any more
   _refetchSlices() {
-    this.sliceAxes.forEach((axis, slot) => {
-      this.full[slot] = {};
-      this.staging[slot] = null;
-      this.materials[slot].uniforms.uUseFull.value = false;
-      if (this.meshes[slot].visible) this.onSliceSettle(slot, this.pos[slot], this.sliceOpts(slot));
-    });
+    this.sliceAxes.forEach((axis, slot) => this._refetch(slot));
     this.dirty = true;
+  }
+
+  _refetch(slot) {
+    this.full[slot] = {};
+    const { timer } = this.loads[slot];
+    clearTimeout(timer);
+    this.loads[slot] = this._newLoad();
+    this.materials[slot].uniforms.uUseFull.value = false;
+    this.request(slot);
+  }
+
+  // The loading of one slice. asked: {req, index, key, done, error} of the last request; floor:
+  // answers to requests before it are dropped; part: a slice arriving block by block; picture: a
+  // coarse one that is shown after the stand-in; until: when the stand-in ends (a complete slice
+  // of another place, see STAND_IN); arrived, interval: of complete slices.
+  _newLoad() {
+    return { asked: null, floor: this.lastRequest + 1, strips: null, part: null, picture: null, until: 0, timer: null,
+      moved: 0, arrived: 0, interval: STAND_IN[0] / 2, sent: -Infinity };
+  }
+
+  // Ask for what the slice needs where it is now. live, moved: it is being dragged, was moved by hand.
+  request(slot, index = this.pos[slot], flags = {}) {
+    if (!this.meshes[slot].visible) return;
+    const opts = this.sliceOpts(slot);
+    if (!opts.layers.length) return;
+    const held = this._held(slot, index, opts);
+    const req = this.onSliceSettle(slot, index, { ...opts, ...flags, ...(held && { held }) });
+    if (!req) return;  // outside the region: not drawn
+    this.lastRequest = Math.max(this.lastRequest, req);
+    this.loads[slot].asked = { req, index, key: JSON.stringify(opts), done: false, error: null };
+  }
+
+  // The number of the parts of a slice being read that can still be used: some layers were hidden.
+  _held(slot, index, opts) {
+    const { part, asked } = this.loads[slot];
+    if (!part?.data || part.index !== index || !asked || asked.done) return null;
+    const { layers, ...rest } = opts, { layers: before, ...same } = JSON.parse(asked.key);
+    return JSON.stringify(rest) === JSON.stringify(same) && layers.every((uid) => before.includes(uid)) ? part.epoch : null;
+  }
+
+  // request, unless what is shown is enough or the same is on its way
+  _requestMissing(slot, flags) {
+    if (!this.meshes[slot].visible || !this._needsRequest(slot)) return;
+    const { asked } = this.loads[slot];
+    if (asked && !asked.done && !asked.error && asked.index === this.pos[slot]
+        && asked.key === JSON.stringify(this.sliceOpts(slot))) return;
+    this.request(slot, this.pos[slot], flags);
+  }
+
+  // the server could not read a slice
+  sliceFailed(slot, req, error) {
+    const asked = this.loads[slot]?.asked;
+    if (asked?.req === req) asked.error = error;
+  }
+
+  _fullUniforms(k) {
+    return {
+      [`uFull${k}`]: { value: PLACEHOLDER },
+      [`uFullOn${k}`]: { value: false },
+      [`uFullRead${k}`]: { value: new THREE.Vector4() },
+      [`uFullQ${k}`]: { value: new THREE.Vector2(0, 1) },
+      [`uFullMode${k}`]: { value: 0 },
+      [`uFullHoles${k}`]: { value: false },
+    };
   }
 
   _sliceMaterial(slot, frag) {
@@ -692,9 +833,7 @@ export class GeovoxViewer {
       uFullO: { value: new THREE.Vector2() },
     };
     this.layers.forEach((_, k) => {
-      own[`uFull${k}`] = { value: PLACEHOLDER };
-      own[`uFullMode${k}`] = { value: 0 };
-      own[`uFullHoles${k}`] = { value: false };
+      Object.assign(own, this._fullUniforms(k));
       own[`uLut${k}`] = { value: this.lutTex[k][this.sliceAxes[slot]] };
     });
     return new THREE.ShaderMaterial({
@@ -748,7 +887,7 @@ export class GeovoxViewer {
     this.pos.push(index);
     this.sliceIds.push(id);
     this.full.push({});
-    this.staging.push(null);
+    this.loads.push(this._newLoad());
     this.settleTimers.push(null);
     this.liveWait.push(null);
     this.liveTarget.push(null);
@@ -761,7 +900,9 @@ export class GeovoxViewer {
     }
     this.materials.push(this._sliceMaterial(slot, shader));
     this.meshes.push(this._sliceMesh(slot));
-    if (visible) this.onSliceSettle(slot, index, this.sliceOpts(slot));
+    this._choosePreview();
+    this._checkRegion();
+    this.request(slot);
     this.dirty = true;
   }
 
@@ -772,7 +913,8 @@ export class GeovoxViewer {
     this.group.remove(mesh);
     mesh.geometry.dispose();
     clearTimeout(this.settleTimers[slot]);
-    for (const list of [this.sliceAxes, this.pos, this.sliceIds, this.full, this.staging, this.settleTimers,
+    this.loads.forEach((load) => clearTimeout(load.timer));  // they know a slice by its slot
+    for (const list of [this.sliceAxes, this.pos, this.sliceIds, this.full, this.loads, this.settleTimers,
       this.liveWait, this.liveTarget, this.meshes]) list.splice(slot, 1);
     const visible = [...this.shared.uSliceVisible.value];
     visible.splice(slot, 1);
@@ -798,51 +940,22 @@ export class GeovoxViewer {
   refreshPlane(axis, index) {
     this.sliceAxes.forEach((currentAxis, slot) => {
       if (currentAxis !== axis || this.pos[slot] !== index) return;
-      this.full[slot] = {};
-      this.staging[slot] = null;
-      this.materials[slot].uniforms.uUseFull.value = false;
-      if (this.meshes[slot].visible) this.onSliceSettle(slot, index, this.sliceOpts(slot));
+      this._refetch(slot);
       this.dirty = true;
     });
   }
 
   // ------------------------------------------------------ data updates
-  // preview frames: a whole volume (final, no z0) or slabs along axis 0 (z0, depth_total)
-  setPreviewFrame(frame) {
-    if (frame.z0 === undefined) {
-      this.setPreview(frame);
-      return true;
-    }
-    let st = this.previewStaging;
-    if (!st || st.stride !== frame.stride) {
-      const [, h, w] = frame.parts[0].shape;
-      st = this.previewStaging = { stride: frame.stride, d: frame.depth_total, h, w, parts: {} };
-      for (const p of frame.parts) {
-        st.parts[p.layer] = { array: new p.array.constructor(st.d * h * w * channels(p.dtype)), dtype: p.dtype };
-      }
-    }
-    for (const p of frame.parts) st.parts[p.layer].array.set(p.array, frame.z0 * st.h * st.w * channels(p.dtype));
-    if (!frame.final) return false;
-    this.previewStaging = null;
-    this.setPreview({
-      stride: st.stride,
-      parts: Object.entries(st.parts).map(([layer, q]) => ({ layer: +layer, array: q.array, dtype: q.dtype, shape: [st.d, st.h, st.w] })),
-    });
-    return true;
-  }
-
   // A block of new base-preview samples for one layer (refresh_layer on the server), put
-  // into the preview being shown and the one being streamed. false: cannot be applied
-  // (no preview yet, other wire dtype): the caller asks for a complete preview instead.
+  // into the preview being shown. false: cannot be applied (no preview yet, other wire dtype):
+  // the caller asks for a complete preview instead.
   applyPreviewPatch(frame) {
     const p = frame.parts[0];
-    const cur = this.preview[frame.layer];
-    if (!cur || cur.dtype !== p.dtype || String(frame.origin ?? [0, 0, 0]) !== String(this.porigin)) return false;
-    const tex = this.shared[`uPrev${frame.layer}`].value;
-    const targets = [{ arrays: [cur.array, tex.image.data], stride: this.stride, shape: this.pshape }];
-    const st = this.previewStaging;
-    const staged = st?.parts[frame.layer];
-    if (staged && staged.dtype === p.dtype) targets.push({ arrays: [staged.array], stride: st.stride, shape: [st.d, st.h, st.w] });
+    const base = this.previews.base, cur = base?.parts[frame.layer];
+    if (!cur || cur.dtype !== p.dtype || String(frame.origin ?? [0, 0, 0]) !== String(base.origin)
+      || String(frame.q) !== String(cur.q)) return false;
+    const { tex } = cur;
+    const targets = [{ arrays: [cur.array, tex.image.data], stride: base.stride, shape: base.shape }];
     const [d, h, w] = p.shape;
     const ch = channels(p.dtype);
     const [z0, y0, x0] = frame.start;
@@ -874,8 +987,8 @@ export class GeovoxViewer {
       }
     }
     tex.needsUpdate = true;
-    this.shared[`uPrevHoles${frame.layer}`].value ||= hasHoles(p);
-    this.dirty = true;
+    cur.holes ||= hasHoles(p);
+    this._choosePreview();
     return true;
   }
 
@@ -887,26 +1000,88 @@ export class GeovoxViewer {
     });
   }
 
-  setPreview(frame) {
-    const [d, h, w] = frame.parts[0].shape;
-    this.pshape = [d, h, w];
-    this.stride = frame.stride;
-    this.porigin = frame.origin ?? [0, 0, 0];
-    this.shared.uPShape.value.set(d, h, w);
-    this.shared.uPOrigin.value.set(...this.porigin);
-    this.shared.uStride.value = frame.stride;
-    for (const p of frame.parts) {
-      const tex = configure(new THREE.Data3DTexture(textureValues(p), w, h, d), this._linear(p.layer, p.dtype), p.dtype);
-      tex.type = dataType(p.dtype);
-      tex.userData.dtype = p.dtype;
-      const old = this.shared[`uPrev${p.layer}`].value;
-      this.shared[`uPrev${p.layer}`].value = tex;
-      if (!isPlaceholder(old)) old.dispose();
-      this.shared[`uPrevMode${p.layer}`].value = textureMode(p.dtype);
-      this.shared[`uPrevHoles${p.layer}`].value = hasHoles(p);
-      this.preview[p.layer] = { array: p.array, dtype: p.dtype };
+  // kind 'base': the volume (or the part of it the viewer was opened on), always kept;
+  // 'region': a finer one of the clip box, null: none
+  setPreview(frame, kind = 'base') {
+    if (!frame) this._dropPreview(kind);
+    else {
+      const shape = frame.parts[0].shape.slice(0, 3), origin = frame.origin ?? [0, 0, 0];
+      let p = this.previews[kind];
+      if (!p || String([p.stride, p.origin, p.shape]) !== String([frame.stride, origin, shape])) {
+        this._dropPreview(kind);
+        p = this.previews[kind] = { stride: frame.stride, origin, shape, parts: [] };
+      }
+      const [d, h, w] = shape;
+      for (const { layer, array, dtype, q } of frame.parts) {
+        const { qlo, qscale } = this.layers[layer];
+        const tex = configure(new THREE.Data3DTexture(textureValues({ array, dtype }), w, h, d), this._linear(layer, dtype), dtype);
+        tex.type = dataType(dtype);
+        tex.userData.dtype = dtype;
+        p.parts[layer]?.tex.dispose();
+        p.parts[layer] = { array, dtype, tex, q: q ?? [qlo, qscale], holes: hasHoles({ array, dtype }) };
+      }
     }
+    this._choosePreview();
+  }
+
+  _dropPreview(kind) {
+    for (const part of this.previews[kind]?.parts ?? []) part?.tex.dispose();
+    this.previews[kind] = null;
+  }
+
+  // The preview to draw `box` from: the region's if it has all of it, else the base preview.
+  _previewFor(box) {
+    const p = this.previews.region;
+    return p && this.previewLayers().every((k) => p.parts[k]) && this.previewCovers(p, box) ? p : this.previews.base;
+  }
+
+  // The layers whose previews are drawn. The base preview has all; the region's is not read for others.
+  previewLayers() {
+    return [...this.layers.keys()].filter((k) => this.layers[k].visible);
+  }
+
+  // The samples of a layer have changed: its preview of the region is not right any more.
+  dropRegionPart(layer) {
+    const parts = this.previews.region?.parts;
+    if (!parts?.[layer]) return;
+    parts[layer].tex.dispose();
+    delete parts[layer];
+    this._choosePreview();
+  }
+
+  previewCovers({ origin, shape, stride }, box) {
+    return box.every(([lo, hi], a) => origin[a] <= lo && hi <= origin[a] + shape[a] * stride);
+  }
+
+  // what the slices show while they move; at once when the clip box changes
+  _choosePreview() {
+    if (!this.shared) return;  // the first clip
+    const p = this._previewFor(this.shownBox());
+    // a large file is shown before its preview is read
+    this.shared.uWaiting.value = this.layers.length > 0 && this.layers[0].preview === false && !p?.parts[0];
+    if (!p) return;
+    this.preview = p.parts;
+    this.pshape = p.shape;
+    this.stride = p.stride;
+    this.porigin = p.origin;
+    this.shared.uPShape.value.set(...p.shape);
+    this.shared.uPOrigin.value.set(...p.origin);
+    this.shared.uStride.value = p.stride;
+    this.layers.forEach((_, k) => {
+      const part = p.parts[k];
+      this.shared[`uPrev${k}`].value = part?.tex ?? PLACEHOLDER_3D;
+      this.shared[`uPrevOn${k}`].value = !!part;
+      if (part) this.shared[`uPrevQ${k}`].value.set(...part.q);
+      this.shared[`uPrevMode${k}`].value = part ? textureMode(part.dtype) : 0;
+      this.shared[`uPrevHoles${k}`].value = part?.holes ?? false;
+    });
     this.dirty = true;
+  }
+
+  // the colormap of a layer that is not drawn as a slice
+  lutOf(layer) {
+    const textures = this.lutTex[layer];
+    return textures.find((t) => !isPlaceholder(t)) ?? textures[0];
   }
 
   // axis: null for every slice orientation, or 0/1/2 for a per-axis colormap
@@ -927,70 +1102,277 @@ export class GeovoxViewer {
     this.dirty = true;
   }
 
-  // slice frames: stage 'coarse' (one frame) or 'full' (row strips, last one final)
+  // Slice frames. Of a slice that is read quickly: 'coarse' (one frame), then 'full' (strips of
+  // rows, the last one final). Of one that takes longer: 'lod' (all of it, decimated), then 'part'
+  // (blocks as they are read; `show` ends a batch). Returns whether something new is shown.
   setSliceFrame(f) {
-    const { axis, index, slot = axis } = f;
-    if (f.parts.length !== this.layers.length) return false;  // read before the layers changed
-    const live = this.liveWait[slot]?.index === index;
-    if (this.sliceAxes[slot] !== axis || (index !== this.pos[slot] && !live)) return false;
-    if (f.stage === 'coarse') {
-      if (index !== this.pos[slot]) return false;  // full-resolution drag waits for the final frame
-      const cur = this.full[slot];
-      if (cur.index === index && cur.factor <= f.factor && String(cur.window) === String(f.window ?? null)) return false; // already better
-      this._applySlice(slot, index, f.factor, f.parts, f.window ?? null);
-      return true;
-    }
-    let st = this.staging[slot];
-    if (!st || st.req !== f.req) {
-      const cols = f.parts[0].shape[1];
-      st = this.staging[slot] = { req: f.req, rows: f.rows_total, cols, parts: {} };
-      for (const p of f.parts) {
-        st.parts[p.layer] = { array: new p.array.constructor(f.rows_total * cols * channels(p.dtype)), dtype: p.dtype };
+    const { axis, slot = axis } = f, load = this.loads[slot];
+    if (this.sliceAxes[slot] !== axis || f.req < load.floor) return false;
+    const parts = f.parts.map((p, i) => {
+      const k = f.uids ? this.layers.findIndex((l) => l.uid === f.uids[i]) : p.layer;
+      const { qlo, qscale } = this.layers[k] ?? {};
+      return { ...p, layer: k, q: f.q?.[i] ?? [qlo, qscale] };
+    });
+    if (parts.some((p) => !this.layers[p.layer])) return false;  // read before the layers changed
+    const place = { req: f.req, index: f.index, factor: f.factor, window: f.window ?? null };
+    if (f.stage === 'coarse') return this._showPicture(slot, { ...place, parts, complete: true });
+    if (f.stage === 'lod') {
+      if (load.part?.epoch !== f.epoch) load.part = { ...place, epoch: f.epoch };
+      load.part.lod = { factor: f.spacing, parts };
+      if (load.part.data) {  // the first block was here before it
+        for (const p of load.part.data) if (!p.whole) this._underlay(load.part, p, [load.part.read, p.had]);
+        const { shape: [rows, cols] } = load.part.data[0];
+        load.part.dirty = [0, rows, 0, cols];
+        return load.part.read && load.part.index === this.pos[slot] && !this._standing(slot) && this._showPart(slot);
       }
+      return this._showPicture(slot, { ...place, factor: f.spacing, parts, complete: false, quality: 'lod' });
     }
-    for (const p of f.parts) st.parts[p.layer].array.set(p.array, f.row0 * st.cols * channels(p.dtype));
+    if (f.stage === 'part') return this._partFrame(slot, f, place, parts);
+    let st = load.strips;
+    if (!st || st.req !== f.req) {
+      const cols = parts[0].shape[1];
+      st = load.strips = { req: f.req, parts: parts.map((p) => ({ layer: p.layer, dtype: p.dtype, q: p.q,
+        shape: [f.rows_total, cols], array: new p.array.constructor(f.rows_total * cols * channels(p.dtype)) })) };
+    }
+    parts.forEach((p, i) => st.parts[i].array.set(p.array, f.row0 * p.shape[1] * channels(p.dtype)));
     if (!f.final) return false;
-    this.staging[slot] = null;
-    const parts = Object.entries(st.parts).map(([layer, q]) => ({ layer: +layer, array: q.array, dtype: q.dtype, shape: [st.rows, st.cols] }));
-    if (live) {
-      this.liveWait[slot] = null;
-      this._movePlane(slot, index, true);
+    load.strips = null;
+    return this._arrived(slot, place, () => this._applySlice(slot, { ...place, parts: st.parts, complete: true }));
+  }
+
+  // A complete slice: show it, if it is of the place where the plane is, or a better stand-in.
+  _arrived(slot, { req, index }, show) {
+    const load = this.loads[slot], now = performance.now();
+    if (load.asked?.req === req) load.asked.done = true;
+    if (this.stops) return this._arrivedStop(slot, index, show);
+    if (now - load.arrived < 1000) load.interval = now - load.arrived;
+    load.arrived = now;
+    if (index !== this.pos[slot]) {  // dragged on since
+      const late = now > load.until && now - load.moved > STAND_IN[0];  // the plane stands still by now
+      if (!load.until || late || this.full[slot].index === this.pos[slot]) return false;
+      this._standIn(slot);
     }
-    this._applySlice(slot, index, f.factor, parts, f.window ?? null);
-    if (live && this.liveTarget[slot] !== null && this.liveTarget[slot] !== index) {
-      this._liveRequest(slot, this.liveTarget[slot]);
-    }
+    show();
     return true;
   }
 
-  // window: [[r0, r1], [c0, c1]] of the plane these samples cover; null: all of it
-  _applySlice(slot, index, factor, parts, window = null) {
-    const mat = this.materials[slot];
+  // Keep showing a complete slice of another place for a while.
+  _standIn(slot) {
+    const load = this.loads[slot], wait = Math.min(STAND_IN[1], Math.max(STAND_IN[0], 2 * load.interval));
+    load.until = performance.now() + wait;
+    clearTimeout(load.timer);
+    load.timer = setTimeout(() => this._standInOver(slot), wait);
+  }
+
+  // It took too long: what there is of the right place, else the preview.
+  _standInOver(slot) {
+    const load = this.loads[slot], { picture, part } = load;
+    load.timer = null;
+    if (this.full[slot].index !== this.pos[slot]) {
+      this.materials[slot].uniforms.uUseFull.value = false;
+      this.dirty = true;
+      if (part?.data && part.index === this.pos[slot]) this._showPart(slot);
+      else if (picture?.index === this.pos[slot]) this._applySlice(slot, picture);
+    }
+    load.picture = null;
+  }
+
+  // whether the plane shows a slice of another place, which only a complete one replaces
+  _standing(slot) {
+    return !!this.loads[slot].timer && this.full[slot].index !== this.pos[slot];
+  }
+
+  // a slice that is coarser than asked for
+  _showPicture(slot, picture) {
+    if (picture.index !== this.pos[slot]) return false;
+    if (this._standing(slot)) {
+      this.loads[slot].picture = picture;
+      return false;
+    }
+    const cur = this.full[slot];
+    if (cur.index === picture.index && String(cur.window) === String(picture.window)
+        && (cur.read || (cur.complete && (!picture.complete || cur.factor <= picture.factor)))) return false;  // already better
+    this._applySlice(slot, picture);
+    return true;
+  }
+
+  // Blocks of a slice that is being read, put together in arrays of the whole slice.
+  _partFrame(slot, f, place, parts) {
+    const load = this.loads[slot], rows = f.rows_total, cols = f.cols_total;
+    let st = load.part;
+    if (!st || st.epoch !== f.epoch) st = load.part = { ...place, epoch: f.epoch };
+    if (st.data?.length > f.uids.length) this._forget(slot, st, f.uids);
+    if (parts.length) {
+      st.data ??= this._partArrays(slot, st, rows, cols, parts);
+      const [h, w] = parts[0].shape;
+      parts.forEach((p) => {
+        const { array, values } = st.data.find((d) => d.layer === p.layer), ch = channels(p.dtype);
+        const from = values === array ? null : textureValues(p);
+        for (let r = 0; r < h; r++) {
+          const at = ((f.row0 + r) * cols + f.col0) * ch, line = [r * w * ch, (r + 1) * w * ch];
+          array.set(p.array.subarray(...line), at);
+          if (from) values.set(from.subarray(...line), at);
+        }
+      });
+      const d = st.dirty ?? [rows, 0, cols, 0];
+      st.dirty = [Math.min(d[0], f.row0), Math.max(d[1], f.row0 + h), Math.min(d[2], f.col0), Math.max(d[3], f.col0 + w)];
+    }
+    if (!f.show || !st.data) return false;
+    st.read = [...f.read, f.rows ? 1 : 2];
+    if (f.final) {
+      load.part = null;
+      return this._arrived(slot, place, () => this._showPart(slot, st, true));
+    }
+    if (st.index !== this.pos[slot] || this._standing(slot)) return false;
+    return this._showPart(slot, st);
+  }
+
+  // Layers that were hidden while the slice is read: their samples do not come any more.
+  _forget(slot, st, uids) {
+    const u = this.materials[slot].uniforms, cur = this.full[slot];
+    for (const { layer } of st.data.filter((p) => !uids.includes(this.layers[p.layer].uid))) {
+      if (cur.st !== st) continue;
+      u[`uFullOn${layer}`].value = false;
+      delete cur.parts[layer];
+    }
+    st.data = st.data.filter((p) => uids.includes(this.layers[p.layer].uid));
+  }
+
+  // Put the decimated picture of a slice in the array of a layer, except where it has been read:
+  // `reads`, [whole lines, next, upto, 1 rows / 2 columns] each.
+  _underlay(st, p, reads) {
+    const lod = st.lod?.parts.find((q) => q.layer === p.layer && q.dtype === p.dtype && String(q.q) === String(p.q));
+    if (!lod) return;
+    const [rows, cols] = p.shape, ch = channels(p.dtype), read = p.array.slice();
+    enlarge(lod.array, lod.shape, p.array, rows, cols, st.lod.factor / st.factor, ch);
+    for (const region of reads) {
+      if (!region) continue;
+      const [full, next, upto, by] = region;
+      for (let r = 0; r < rows; r++) {
+        const to = by === 1 ? (r < full ? cols : r < next ? upto : 0) : r < upto ? next : full;
+        p.array.set(read.subarray(r * cols * ch, (r * cols + to) * ch), r * cols * ch);
+      }
+    }
+    if (p.values !== p.array) p.values.set(textureValues(p));
+    Object.assign(p, { whole: true, had: null, base: { quality: 'lod', factor: st.lod.factor } });
+  }
+
+  // Arrays for a slice that arrives in blocks: until a place is read they hold what is shown of
+  // it now, or its decimated picture. `whole`: they have a value everywhere; else `had`: where.
+  _partArrays(slot, st, rows, cols, parts) {
+    const cur = this.full[slot];
+    const same = cur.index === st.index && String(cur.window) === String(st.window);
+    return parts.map((p) => {
+      const ch = channels(p.dtype), array = new p.array.constructor(rows * cols * ch);
+      const values = texel(p.dtype) ? new Float32Array(rows * cols * ch) : array;
+      const shown = same && (cur.complete || cur.read) ? cur.parts[p.layer] : null;
+      if (shown?.read && cur.factor === st.factor && cur.rows === rows && cur.cols === cols
+          && shown.dtype === p.dtype && String(shown.q) === String(p.q)) {  // read in part before a layer was added
+        array.set(shown.array);
+        if (values !== array) values.set(textureValues({ array, dtype: p.dtype }));
+        const part = { layer: p.layer, dtype: p.dtype, q: p.q, shape: [rows, cols], array, values, whole: false, had: shown.read };
+        this._underlay(st, part, [shown.read]);
+        return part;
+      }
+      const from = [shown && !shown.read && { ...shown, shape: [cur.rows, cur.cols], factor: cur.factor,
+        base: shown.base ?? { quality: cur.quality ?? 'decimated', factor: cur.factor } },
+        ...(st.lod?.parts ?? []).filter((q) => q.layer === p.layer)
+          .map((q) => ({ ...q, factor: st.lod.factor, base: { quality: 'lod', factor: st.lod.factor } }))]
+        .find((q) => q && q.dtype === p.dtype && String(q.q) === String(p.q));
+      if (from) {
+        enlarge(from.array, from.shape, array, rows, cols, from.factor / st.factor, ch);
+        if (values !== array) values.set(textureValues({ array, dtype: p.dtype }));
+      } else blank(p.dtype, values);
+      return { layer: p.layer, dtype: p.dtype, q: p.q, shape: [rows, cols], array, values, whole: !!from, base: from?.base };
+    });
+  }
+
+  // Show what has been read of a slice; the textures get only what is new.
+  _showPart(slot, st = this.loads[slot].part, complete = false) {
+    const cur = this.full[slot], u = this.materials[slot].uniforms;
+    if (cur.st !== st) {
+      // what is shown now is complete and cannot be kept where nothing is read yet: wait for all
+      if (!complete && cur.complete && cur.index === st.index && cur.factor <= 2 * st.factor
+          && st.data.some((p) => !p.whole && cur.parts[p.layer])) return false;
+      this._applySlice(slot, { ...st, parts: st.data, complete });
+      this.full[slot].st = st;
+    } else {
+      const [r0, r1, c0, c1] = st.dirty ?? [0, 0, 0, 0];
+      if (r1 > r0) for (const p of st.data) this._uploadPart(u[`uFull${p.layer}`].value, r0, r1, c0, c1);
+    }
+    st.dirty = null;
+    const entry = this.full[slot];
+    entry.read = complete ? null : st.read;
+    entry.complete = complete;
+    for (const p of st.data) {
+      const more = p.had && amount(p.had, p.shape) > amount(st.read, p.shape) ? p.had : st.read;
+      const read = complete || p.whole ? null : more;
+      u[`uFullRead${p.layer}`].value.set(...(read ?? [0, 0, 0, 0]));
+      entry.parts[p.layer].read = read;
+      entry.parts[p.layer].base = complete ? null : p.base;
+      u[`uFullHoles${p.layer}`].value = complete ? hasHoles(p) : p.dtype === 'u1';
+    }
+    this.dirty = true;
+    return true;
+  }
+
+  // Send rows [r0, r1), columns [c0, c1) of a texture's array to the GPU.
+  _uploadPart(tex, r0, r1, c0, c1) {
+    const r = this.renderer, gl = r.getContext(), state = r.state;
+    if (r.properties.get(tex).__webglTexture === undefined || r.properties.get(tex).__version !== tex.version) {
+      r.initTexture(tex);  // all of it
+      return;
+    }
+    state.bindTexture(gl.TEXTURE_2D, r.properties.get(tex).__webglTexture);
+    const set = (values) => Object.entries(values).forEach(([name, value]) => state.pixelStorei(gl[name], value));
+    set({ UNPACK_FLIP_Y_WEBGL: false, UNPACK_PREMULTIPLY_ALPHA_WEBGL: false, UNPACK_ALIGNMENT: 1,
+      UNPACK_ROW_LENGTH: tex.image.width, UNPACK_SKIP_ROWS: r0, UNPACK_SKIP_PIXELS: c0 });
+    const type = { [THREE.UnsignedByteType]: gl.UNSIGNED_BYTE, [THREE.HalfFloatType]: gl.HALF_FLOAT, [THREE.FloatType]: gl.FLOAT }[tex.type];
+    state.texSubImage2D(gl.TEXTURE_2D, 0, c0, r0, c1 - c0, r1 - r0, tex.format === THREE.RGBAFormat ? gl.RGBA : gl.RED, type, tex.image.data);
+    set({ UNPACK_ROW_LENGTH: 0, UNPACK_SKIP_ROWS: 0, UNPACK_SKIP_PIXELS: 0 });
+    state.unbindTexture();
+  }
+
+  // Show a slice: {index, factor, window, parts: [{layer, array, dtype, shape, q}], complete}.
+  // window: [[r0, r1], [c0, c1]] of the plane these samples cover; null: all of it. quality: 'lod' when
+  // it is from a decimated copy; base: what a part has where it was not read yet, {quality, factor}
+  _applySlice(slot, { index, factor, window, parts, complete, quality = null }) {
+    const u = this.materials[slot].uniforms;
     const [h, w] = parts[0].shape;
-    const entry = { index, factor, cols: w, rows: h, window, f2: new Set(), parts: {} };
+    const entry = { index, factor, cols: w, rows: h, window, complete, quality, read: null, st: null, f2: new Set(), parts: {} };
     for (const p of parts) {
-      const key = `uFull${p.layer}`;
-      let tex = mat.uniforms[key].value;
+      const k = p.layer;
+      let tex = u[`uFull${k}`].value;
+      const values = p.values ?? textureValues(p);
       if (tex === PLACEHOLDER || tex.image.width !== w || tex.image.height !== h || tex.userData.dtype !== p.dtype) {
         if (tex !== PLACEHOLDER) tex.dispose();
-        tex = new THREE.DataTexture(textureValues(p), w, h);
+        tex = new THREE.DataTexture(values, w, h);
         tex.type = dataType(p.dtype);
         tex.userData.dtype = p.dtype;
-        configure(tex, this._linear(p.layer, p.dtype), p.dtype);
-        mat.uniforms[key].value = tex;
+        configure(tex, this._linear(k, p.dtype), p.dtype);
+        u[`uFull${k}`].value = tex;
       } else {
-        tex.image.data = textureValues(p);
+        tex.image.data = values;
         tex.needsUpdate = true;
       }
-      mat.uniforms[`uFullMode${p.layer}`].value = textureMode(p.dtype);
-      mat.uniforms[`uFullHoles${p.layer}`].value = hasHoles(p);
-      if (p.dtype === 'q2') entry.f2.add(p.layer);
-      entry.parts[p.layer] = { array: p.array, dtype: p.dtype };
+      u[`uFullOn${k}`].value = true;
+      u[`uFullRead${k}`].value.set(0, 0, 0, 0);
+      u[`uFullQ${k}`].value.set(...p.q);
+      u[`uFullMode${k}`].value = textureMode(p.dtype);
+      u[`uFullHoles${k}`].value = hasHoles(p);
+      if (p.dtype === 'q2') entry.f2.add(k);
+      entry.parts[k] = { array: p.array, dtype: p.dtype, q: p.q, base: p.base };
     }
-    mat.uniforms.uFullF.value = factor;
-    mat.uniforms.uFullN.value.set(w, h);
-    mat.uniforms.uFullO.value.set(window ? window[1][0] : 0, window ? window[0][0] : 0);
-    mat.uniforms.uUseFull.value = true;
+    for (const k of this.layers.keys()) {  // layers that were not read (hidden ones)
+      if (entry.parts[k]) continue;
+      if (u[`uFull${k}`].value !== PLACEHOLDER) u[`uFull${k}`].value.dispose();
+      u[`uFull${k}`].value = PLACEHOLDER;
+      u[`uFullOn${k}`].value = false;
+    }
+    u.uFullF.value = factor;
+    u.uFullN.value.set(w, h);
+    u.uFullO.value.set(window ? window[1][0] : 0, window ? window[0][0] : 0);
+    u.uUseFull.value = true;
     this.full[slot] = entry;
     this.dirty = true;
   }
@@ -998,29 +1380,38 @@ export class GeovoxViewer {
   // ---------------------------------------- what to request for a slice
   // decimation so that ~1 data sample maps to >= 1 screen pixel (power of 2)
   _neededFactor(slot) {
+    // a picture being saved needs more than the screen does
+    const dpr = this.pictureScale ?? (window.devicePixelRatio || 1);
+    const samples = this._samplesPerPixel(slot);
+    if (!samples) return 1;
+    const ratio = Math.min(...samples) / dpr;
+    return ratio < 2 ? 1 : Math.min(32, 2 ** Math.floor(Math.log2(ratio)));
+  }
+
+  // samples per CSS pixel along the two axes of a slice, on average; null: partly behind the camera
+  _samplesPerPixel(slot) {
     const mesh = this.meshes[slot];
     const pos = mesh.geometry.attributes.position;
     const corner = (i) => mesh.localToWorld(new THREE.Vector3().fromBufferAttribute(pos, i));
     const p0 = corner(0), p1 = corner(1), p2 = corner(2);
     const inFront = [p0, p1, p2].every((p) => p.clone().applyMatrix4(this.camera.matrixWorldInverse).z < 0);
-    if (!inFront) return 1;
-    const dpr = window.devicePixelRatio || 1;
+    if (!inFront) return null;
     const s0 = this._toScreen(p0);
-    const lb = this._toScreen(p1).distanceTo(s0) * dpr;  // along in-plane axis b
-    const la = this._toScreen(p2).distanceTo(s0) * dpr;  // along in-plane axis a
+    const lb = this._toScreen(p1).distanceTo(s0);  // along in-plane axis b
+    const la = this._toScreen(p2).distanceTo(s0);  // along in-plane axis a
     const [a, b] = otherAxes(this.sliceAxes[slot]);
-    const ratio = Math.min(this.shape[a] / Math.max(la, 1), this.shape[b] / Math.max(lb, 1));
-    return ratio < 2 ? 1 : Math.min(32, 2 ** Math.floor(Math.log2(ratio)));
+    return [this.shape[a] / Math.max(la, 1), this.shape[b] / Math.max(lb, 1)];
   }
 
   // u8 layers whose quantization step is coarse relative to the current clim
   _f2Layers() {
     if (this.stops) return [];  // the precision is that of the file
-    return this.layers.filter((l) => l.encoding === 'u8' && (l.clim[1] - l.clim[0]) < 127.5 * l.qscale).map((l) => l.id);
+    return this.layers.filter((l) => l.visible && l.encoding === 'u8' && (l.clim[1] - l.clim[0]) < 127.5 * l.qscale).map((l) => l.id);
   }
 
   sliceOpts(slot) {
-    return { factor: this._neededFactor(slot), f2: this._f2Layers(), window: this.sliceWindow(slot) };
+    return { factor: this._neededFactor(slot), f2: this._f2Layers(), window: this.sliceWindow(slot),
+      layers: this.layers.filter((l) => l.visible).map((l) => l.uid) };
   }
 
   // ---------------------------------------- the region (clip box): what is read
@@ -1039,7 +1430,7 @@ export class GeovoxViewer {
   // the box the scene fills, for the axes and the camera: the region, or the whole volume
   // while the clip leaves the slices alone
   shownBox() {
-    const whole = this.clip.enabled && !this.clip.slices && this.shared.uSliceVisible.value.some(Boolean);
+    const whole = this.clip.enabled && !this.clip.slices && (this.shared?.uSliceVisible.value.some(Boolean) ?? true);
     return whole ? this.shape.map((n) => [0, n]) : this.regionBox();
   }
 
@@ -1066,15 +1457,23 @@ export class GeovoxViewer {
 
   // whether a slice that is drawn still waits for its data
   sliceLoading(slot) {
-    return this.meshes[slot].visible && !this.sliceOutside(slot) && (this._needsRequest(slot) || !!this.staging[slot]);
+    return this.meshes[slot].visible && this._needsRequest(slot) && !this.loads[slot].asked?.error;
   }
 
+  // the error of a slice that could not be read; null: none
+  sliceError(slot) {
+    const { asked } = this.loads[slot];
+    return this.meshes[slot].visible && asked?.index === this.pos[slot] && this._needsRequest(slot) ? asked.error : null;
+  }
+
+  // whether what is shown is not (yet) what the slice needs where it is
   _needsRequest(slot) {
     const cur = this.full[slot];
-    if (this.sliceOutside(slot)) return false;
-    if (cur.index !== this.pos[slot]) return true;
+    if (this.sliceOutside(slot) || !this.layers.some((l) => l.visible)) return false;
+    if (cur.index !== this.pos[slot] || !cur.complete) return true;
     if (String(cur.window ?? null) !== String(this.sliceWindow(slot))) return true;
     if (cur.factor > this._neededFactor(slot)) return true;
+    if (this.layers.some((l, k) => l.visible && !cur.parts[k])) return true;
     return this._f2Layers().some((id) => !cur.f2.has(id));
   }
 
@@ -1082,11 +1481,7 @@ export class GeovoxViewer {
   scheduleRefine(delay = 250) {
     clearTimeout(this.refineTimer);
     this.refineTimer = setTimeout(() => {
-      for (let slot = 0; slot < this.meshes.length; slot++) {
-        if (this.meshes[slot].visible && this._needsRequest(slot)) {
-          this.onSliceSettle(slot, this.pos[slot], this.sliceOpts(slot));
-        }
-      }
+      for (const slot of this.meshes.keys()) this._requestMissing(slot);
     }, delay);
   }
 
@@ -1097,7 +1492,7 @@ export class GeovoxViewer {
 
   setInterp(layer, mode) {
     this.layers[layer].interp = mode;
-    const texs = [this.shared[`uPrev${layer}`].value, ...this.materials.map((m) => m.uniforms[`uFull${layer}`].value)];
+    const texs = [...Object.values(this.previews).map((p) => p?.parts[layer]?.tex ?? PLACEHOLDER_3D), ...this.materials.map((m) => m.uniforms[`uFull${layer}`].value)];
     for (const t of texs) {
       if (isPlaceholder(t)) continue;
       configure(t, this._linear(layer, t.userData.dtype), t.userData.dtype);
@@ -1129,7 +1524,15 @@ export class GeovoxViewer {
   setLayerVisible(layer, on) {
     this.shared[`uVis${layer}`].value = on;
     this.layers[layer].visible = on;
+    this._choosePreview();
+    if (on) this.onRegionChange?.();  // its preview of the region may be missing
     if (layer === 0) this._updateSliceTransparency();
+    if (on) this.scheduleRefine(0);  // hidden layers are not read
+    else for (const [slot, { asked }] of this.loads.entries()) {  // nor read on
+      if (!asked || asked.done || asked.error || !this.meshes[slot].visible) continue;
+      if (this.layers.some((l) => l.visible)) this._requestMissing(slot);
+      else this._left(slot);
+    }
     this.dirty = true;
   }
 
@@ -1149,7 +1552,10 @@ export class GeovoxViewer {
   setSliceVisible(slot, on) {
     this.meshes[slot].visible = on;
     this.shared.uSliceVisible.value[slot] = Number(on);
+    this._choosePreview();
+    this._checkRegion();
     if (on) this.scheduleRefine(0);
+    else this._left(slot);
     this.dirty = true;
   }
 
@@ -1167,13 +1573,40 @@ export class GeovoxViewer {
   setPos(slot, index, settleDelay = 0, notify = true, live = false) {
     const axis = this.sliceAxes[slot];
     index = this._stop(axis, THREE.MathUtils.clamp(Math.round(index), 0, this.shape[axis] - 1));
-    if (live && (this.fullResDrag || this.stops) && this.meshes[slot].visible) {
+    if (live && this.stops && this.meshes[slot].visible) {
       this._liveRequest(slot, index);
       return;
     }
     this.liveTarget[slot] = null;
     this.liveWait[slot] = null;
-    if (this._movePlane(slot, index, notify)) this._scheduleSettle(slot, settleDelay);
+    const full = live && this.fullResDrag && this.meshes[slot].visible;
+    if (!this._movePlane(slot, index, notify, full)) return;
+    if (full) {
+      clearTimeout(this.settleTimers[slot]);
+      this._liveSettle(slot);
+    } else {
+      if (settleDelay) this._left(slot);
+      this._scheduleSettle(slot, settleDelay, live);
+    }
+  }
+
+  // a slice that is still being read for a place the plane has left gives way to others
+  _left(slot) {
+    const { asked } = this.loads[slot];
+    if (!asked || asked.done || asked.error) return;
+    asked.done = true;
+    this.onSliceLeave(slot);
+  }
+
+  // dragged in full resolution: ask for where the plane is now, but not too often
+  _liveSettle(slot) {
+    const load = this.loads[slot], early = load.sent + LIVE_INTERVAL - performance.now();
+    if (early <= 0) {
+      load.sent = performance.now();
+      this._requestMissing(slot, { live: true, moved: true });
+    } else {
+      this.settleTimers[slot] = setTimeout(() => this._liveSettle(slot), early);
+    }
   }
 
   // the nearest position a slice can stop at: any, or one of those in an exported page
@@ -1188,35 +1621,51 @@ export class GeovoxViewer {
     return stops ? stops[THREE.MathUtils.clamp(stops.indexOf(this._stop(axis, at)) + n, 0, stops.length - 1)] : at + n;
   }
 
+  // An exported page: the plane moves once its slice has arrived.
   _liveRequest(slot, index) {
     this.liveTarget[slot] = index;
     const wait = this.liveWait[slot];
-    // a dropped request (superseded by another request of this slice) must not block forever
+    // a slice that could not be loaded must not block forever
     if (wait && performance.now() - wait.t < 2000) return;
     if (index === this.pos[slot] && !this._needsRequest(slot)) {
       this.liveWait[slot] = null;
       return;
     }
     this.liveWait[slot] = { index, t: performance.now() };
-    this.onSliceSettle(slot, index, this.sliceOpts(slot));
+    this.request(slot, index);
+  }
+
+  _arrivedStop(slot, index, show) {
+    const live = this.liveWait[slot]?.index === index;
+    if (index !== this.pos[slot] && !live) return false;
+    if (live) {
+      this.liveWait[slot] = null;
+      this._movePlane(slot, index, true);
+    }
+    show();
+    if (live && this.liveTarget[slot] !== null && this.liveTarget[slot] !== index) this._liveRequest(slot, this.liveTarget[slot]);
+    return true;
   }
 
   setFullResDrag(on) {
     this.fullResDrag = !!on;
-    // finish a pending move with the regular path
-    this.liveTarget.forEach((target, slot) => {
-      if (target !== null && !this.fullResDrag) this.setPos(slot, target);
-    });
   }
 
-  _movePlane(slot, index, notify) {
-    const axis = this.sliceAxes[slot];
+  // full: dragged in full resolution, the slice shown stays until the one of the new place is there
+  _movePlane(slot, index, notify, full = false) {
+    const axis = this.sliceAxes[slot], load = this.loads[slot], cur = this.full[slot];
     if (index === this.pos[slot]) return false;
+    const complete = cur.complete && cur.index === this.pos[slot];
     this.pos[slot] = index;
-    this.staging[slot] = null;
     this.meshes[slot].position.setComponent(axis, index);
     this.materials[slot].uniforms.uIndex.value = index;
-    this.materials[slot].uniforms.uUseFull.value = this.full[slot].index === index;
+    Object.assign(load, { picture: null, moved: performance.now() });
+    if (!full) {
+      clearTimeout(load.timer);
+      Object.assign(load, { timer: null, until: 0 });
+    } else if (complete) this._standIn(slot);
+    else load.until ||= performance.now();  // nothing to keep, but the next complete slice will be
+    this.materials[slot].uniforms.uUseFull.value = cur.index === index || !!load.timer;
     this.shared.uSliceIdx.value[slot] = index;
     this.dirty = true;
     this.onPosChange(slot, index);
@@ -1224,13 +1673,9 @@ export class GeovoxViewer {
     return true;
   }
 
-  _scheduleSettle(slot, delay) {
+  _scheduleSettle(slot, delay, moved = false) {
     clearTimeout(this.settleTimers[slot]);
-    this.settleTimers[slot] = setTimeout(() => {
-      if (this.meshes[slot].visible && this._needsRequest(slot)) {
-        this.onSliceSettle(slot, this.pos[slot], this.sliceOpts(slot));
-      }
-    }, delay);
+    this.settleTimers[slot] = setTimeout(() => this._requestMissing(slot, moved ? { moved } : {}), delay);
   }
 
   // ------------------------------------------------------------ events
@@ -1283,16 +1728,21 @@ export class GeovoxViewer {
   _pickLine(object, mouse) {
     const { segments } = object.userData;
     const position = object.geometry.attributes.position;
-    const count = position.count;
-    const world = new THREE.Vector3();
+    const count = position.count, p = position.array;
+    const width = this.canvas.clientWidth / 2, height = this.canvas.clientHeight / 2;
     const screen = new Float32Array(count * 3);  // x, y, ndc z
     object.updateMatrixWorld();
-    for (let i = 0; i < count; i++) {
-      object.localToWorld(world.fromBufferAttribute(position, i)).project(this.camera);
-      screen[3 * i] = (world.x + 1) / 2 * this.canvas.clientWidth;
-      screen[3 * i + 1] = (1 - world.y) / 2 * this.canvas.clientHeight;
-      screen[3 * i + 2] = world.z;
+    const m = new THREE.Matrix4().multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse)
+      .multiply(object.matrixWorld).elements;
+    for (let i = 0; i < 3 * count; i += 3) {
+      const x = p[i], y = p[i + 1], z = p[i + 2];
+      const w = 1 / (m[3] * x + m[7] * y + m[11] * z + m[15]);
+      screen[i] = ((m[0] * x + m[4] * y + m[8] * z + m[12]) * w + 1) * width;
+      screen[i + 1] = (1 - (m[1] * x + m[5] * y + m[9] * z + m[13]) * w) * height;
+      screen[i + 2] = (m[2] * x + m[6] * y + m[10] * z + m[14]) * w;
     }
+    // how far a segment may be; in scene units that depends on its depth, see below
+    const reach = object.userData.units === 'samples' ? Infinity : Math.max(2, object.userData.width / 2 + 2);
     let best = null;
     for (let s = 0; s < segments.length / 2; s++) {
       const i = segments[2 * s], j = segments[2 * s + 1];
@@ -1300,8 +1750,9 @@ export class GeovoxViewer {
       if (zi < -1 || zi > 1 || zj < -1 || zj > 1) continue;  // (partly) outside the depth range
       const ax = screen[3 * i], ay = screen[3 * i + 1], dx = screen[3 * j] - ax, dy = screen[3 * j + 1] - ay;
       const t = Math.min(1, Math.max(0, ((mouse.x - ax) * dx + (mouse.y - ay) * dy) / Math.max(dx * dx + dy * dy, 1e-12)));
-      const off = Math.hypot(ax + t * dx - mouse.x, ay + t * dy - mouse.y);
-      if (off > 2 && object.userData.units !== 'samples' && off > object.userData.width / 2 + 2) continue;
+      const ox = ax + t * dx - mouse.x, oy = ay + t * dy - mouse.y;
+      if (ox * ox + oy * oy > reach * reach) continue;
+      const off = Math.hypot(ox, oy);
       const a = new THREE.Vector3().fromBufferAttribute(position, i), b = new THREE.Vector3().fromBufferAttribute(position, j);
       const point = object.localToWorld(a.clone().lerp(b, t));
       if (off > markPixels(object, point, this.camera, this.canvas.clientHeight) / 2 + 2) continue;
@@ -1393,7 +1844,7 @@ export class GeovoxViewer {
         this.onSelect?.((ev.clientX - rect.left) / rect.width, (ev.clientY - rect.top) / rect.height,
           { alt: ev.altKey, shift: ev.shiftKey, ctrl: ev.ctrlKey, meta: ev.metaKey });
       }
-      if (drag?.mode === 'slice') this._scheduleSettle(drag.slot, 0);
+      if (drag?.mode === 'slice') this._scheduleSettle(drag.slot, 0, true);
       else if (drag) this.scheduleRefine();
       drag = null;
       if (c.hasPointerCapture(ev.pointerId)) c.releasePointerCapture(ev.pointerId);
@@ -1511,27 +1962,38 @@ export class GeovoxViewer {
     for (let a = 0; a < 3; a++) idx[a] = THREE.MathUtils.clamp(idx[a], 0, this.shape[a] - 1);
     const full = this.full[slot];
     const [ra, ca] = axis === 0 ? [1, 2] : axis === 1 ? [0, 2] : [0, 1];  // row/col axes of the 2D slice
-    // quality: 'exact' | 'quantized' (u1 / q2 codes, or rounded to f2 / f4) | 'decimated' (1/factor slice) | 'preview'
+    // quality: 'exact' | 'quantized' (u1 / q2 codes, or rounded to f2 / f4) | 'decimated' (1/factor slice)
+    // | 'lod' (mean of about factor x factor samples) | 'preview' | 'unavailable' (nothing there yet)
     const quantized = (dtype, label) => dtype === 'q2' || dtype === 'u2' || (dtype === 'u1' && !label);
     const values = this.layers.map((layer) => {
       const label = layer.encoding === 'label';
       const [r0, c0] = full.window ? [full.window[0][0], full.window[1][0]] : [0, 0];
       const r = Math.round((idx[ra] - r0) / full.factor), c = Math.round((idx[ca] - c0) / full.factor);
       const inWindow = r >= 0 && c >= 0 && r < full.rows + 1 && c < full.cols + 1;
-      const fp = full.index === this.pos[slot] && inWindow ? full.parts?.[layer.id] : null;
-      if (fp) {
+      const fp = full.index === this.pos[slot] && this.materials[slot].uniforms.uUseFull.value && inWindow ? full.parts?.[layer.id] : null;
+      let read = full.complete;
+      if (fp && full.read) {
+        const [whole, next, upto, by] = fp.read ?? full.read, [m, n] = by === 1 ? [r, c] : [c, r];
+        read = m < whole || (m < next && n < upto);
+      }
+      // else what is drawn there until it is read: its decimated copy or the coarser slice before
+      const base = !fp || read ? null : full.read ? fp.base : { quality: full.quality ?? 'decimated', factor: full.factor };
+      if (fp && (read || base)) {
         const quality = full.factor > 1 ? 'decimated' : quantized(fp.dtype, label) || layer.rounded ? 'quantized' : 'exact';
         const at = Math.min(r, full.rows - 1) * full.cols + Math.min(c, full.cols - 1);
-        return { name: layer.name, value: decodeValue(fp.array, at, layer, fp.dtype),
-          quality, factor: full.factor, label };
+        return { name: layer.name, value: decodeValue(fp.array, at, fp.q, fp.dtype),
+          quality: base?.quality ?? quality, factor: base?.factor ?? full.factor, label };
       }
       const pv = this.preview[layer.id];
-      if (!pv) return { name: layer.name, value: NaN, quality: 'preview', label };
+      if (!pv) return { name: layer.name, value: NaN, quality: 'unavailable', label };
       const [, p1, p2] = this.pshape;
+      if (!this.previewCovers({ origin: this.porigin, shape: this.pshape, stride: this.stride }, idx.map((v) => [v, v + 1]))) {
+        return { name: layer.name, value: NaN, quality: 'unavailable', label };  // not drawn there
+      }
       const q = idx.map((v, a) => THREE.MathUtils.clamp(Math.round((v - this.porigin[a]) / this.stride), 0, this.pshape[a] - 1));
-      return { name: layer.name, value: decodeValue(pv.array, (q[0] * p1 + q[1]) * p2 + q[2], layer, pv.dtype),
+      return { name: layer.name, value: decodeValue(pv.array, (q[0] * p1 + q[1]) * p2 + q[2], pv.q, pv.dtype),
         quality: 'preview', label };
     });
-    return { axis, id: this.sliceIds[slot], idx, values };
+    return { axis, id: this.sliceIds[slot], idx, values, moving: this._standing(slot) };
   }
 }

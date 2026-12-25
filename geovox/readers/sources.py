@@ -61,18 +61,27 @@ class SegyVolume:
     kind = 'seismic'
 
     def __init__(self, path):
-        from cigsegy import SegyNP
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')  # without a geometry it becomes 2D: told below
-            self._segy = SegyNP(str(path))
+        self.file = str(path)
+        import cigsegy
+        with warnings.catch_warnings(record=True) as told:
+            warnings.simplefilter('always')  # what is no volume becomes 2D: told below
+            self._segy = cigsegy.SegyNP(str(path))
+            if self._segy.ndim == 2 and hasattr(cigsegy, 'inspect'):
+                look = cigsegy.inspect(str(path))
+                if look.shape and len(look.shape) == 3 and look.kind == 'prestack' and look.fill <= 1:
+                    self._segy.close()  # shot gathers, one trace for each channel: a grid, too
+                    self._segy = cigsegy.SegyNP(str(path), ndim=3)
         shape = tuple(int(n) for n in self._segy.shape)
         if len(shape) != 3:
             self._segy.close()
             raise ValueError(f'{path.name}: ' + (
                 'prestack data (4D) cannot be shown' if len(shape) == 4 else
-                f'no regular inline / crossline grid found in the headers ({shape[0]} traces of {shape[1]} samples)'))
+                f'not a post-stack volume ({shape[0]} traces of {shape[1]} samples). '
+                + ' '.join(str(w.message) for w in told)).strip())
         self.shape, self.dtype = shape, np.dtype(self._segy.dtype)
         meta = self._segy.metainfo
+        # bytes from sample to sample of a file sorted by inline: only used to choose what to read at once
+        self.strides = (shape[1] * int(meta['tracesize']), int(meta['tracesize']), int(meta['esize']))
         axes = (('Inline', '', meta['start_iline'], meta['istep']), ('Crossline', '', meta['start_xline'], meta['xstep']),
                 ('Time', 'ms', meta['start_time'], meta['dt'] / 1000))
         self.coordinates = [dict(name=name, unit=unit, origin=float(start), step=float(step or 1))
@@ -108,6 +117,8 @@ def volume_shape(shape, order):
 class Ordered:
     """Data whose dimensions are in another order, or not in native byte order, read as
     (inline, crossline, time). Nothing is copied but what is read."""
+
+    wraps = reordered = True
 
     def __init__(self, data, order):
         self.data = data

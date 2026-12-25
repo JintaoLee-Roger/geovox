@@ -6,6 +6,7 @@ Boxes are ``[(start, stop)] * 3`` in source sample indices, half-open.
 import math
 
 PREVIEW_TARGET = 160  # max preview size along any axis
+RENDER_SAMPLES = 2 ** 35  # of volume rendering, a byte each on the graphics card
 
 
 def region_box(clip, shape):
@@ -24,6 +25,17 @@ def region_box(clip, shape):
         hi = max(min(math.floor(last) + 1, n), lo + 1)  # sample i is kept when first <= i <= last
         box[a] = (lo, hi)
     return box
+
+
+def check_rendering(box):
+    """An error when the samples of ``box`` are more than ``RENDER_SAMPLES``. A graphics card may
+    take fewer: then the page says so, before it reads them."""
+    size = [hi - lo for lo, hi in box]
+    if math.prod(size) > RENDER_SAMPLES:
+        raise ValueError(f'volume rendering needs every sample on the graphics card, one byte each: '
+                         f'{" x ".join(map(str, size))} samples are {math.prod(size) / 1e9:.1f} GB, more than '
+                         f'{RENDER_SAMPLES / 1e9:.1f} GB. Clip the scene to a part, or show a thinned volume, '
+                         'e.g. data[::4, ::4, ::4]')
 
 
 def preview_stride(box):

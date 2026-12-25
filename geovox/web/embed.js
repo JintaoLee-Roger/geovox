@@ -13,8 +13,12 @@
  *                                    what changes; {missing: 'skip'} skips layers / objects /
  *                                    slices this dataset lacks; returns {revision, skipped}
  *   waitReady({timeout})             resolves when nothing is loading any more
- *   capture({max_size, format, transparent, trim, padding})  {image: data URL (jpeg unless
- *                                    format 'png'), format, width, height, ready, state}
+ *   capture({max_size, pixels, format, transparent, trim, padding, colorbar, dark_text})  {image: data URL
+ *                                    (jpeg unless format 'png' or 'pdf'), format, width, height, ready, state};
+ *                                    colorbar: true puts the one shown in the page beside it,
+ *                                    'only' gives it alone; pixels: the longer side, 256-8000, whatever
+ *                                    the size of the page; dark_text: for a transparent image
+ *                                    on a light page, whatever the background here
  *   convertCoordinates(position, {from, to})  between 'index', 'coordinate' and 'world'
  *   onChange(cb)                     every change {revision, source, origin, patch}; source is
  *                                    panel, keyboard, pointer, command, link or system, origin
@@ -31,11 +35,11 @@
  * embedViewer(el, undefined, {pane}): same origin, no embed_origins needed.
  *
  * Options: pane; controls (false hides Settings); sections (Settings sections to show:
- * view, slices, axes, clip, volume, layers, geometry, colorbar, export, details, shortcuts); keyboard (false leaves
- * all keys to the host page).
+ * layers, slices, geometry, view, clip, volume, colorbar, axes, export, shortcuts, details); keyboard (false leaves
+ * all keys to the host page); credit (false removes the "Powered by geovox" link).
  */
 export function embedViewer(container, url = new URL('.', import.meta.url),
-  { pane = 'main', controls = true, sections = null, keyboard = true } = {}) {
+  { pane = 'main', controls = true, sections = null, keyboard = true, credit = true } = {}) {
   const base = new URL(url, location.href);
   // Treat an explicit /viewer URL as a directory when resolving embed.html.
   if (!base.pathname.endsWith('/')) base.pathname += '/';
@@ -45,6 +49,7 @@ export function embedViewer(container, url = new URL('.', import.meta.url),
   src.searchParams.set('controls', controls ? '1' : '0');
   if (sections) src.searchParams.set('sections', [...sections].join(','));
   if (!keyboard) src.searchParams.set('keyboard', '0');
+  if (!credit) src.searchParams.set('credit', '0');
   const newFrame = () => {
     const frame = document.createElement('iframe');
     frame.title = 'geovox viewer';
@@ -158,7 +163,7 @@ export function embedViewer(container, url = new URL('.', import.meta.url),
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error('Viewer command timed out'));
-        }, (['wait_ready', 'send'].includes(action) ? args.timeout + 5 : 30) * 1000);
+        }, (['wait_ready', 'send'].includes(action) ? args.timeout + 5 : args.pixels || args.format === 'pdf' ? 300 : 30) * 1000);
         pending.set(id, { resolve, reject, timer });
         iframe.contentWindow.postMessage({ type: 'geovox:embed-command', id, action, args }, src.origin);
       });

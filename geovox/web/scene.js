@@ -1,4 +1,7 @@
 import * as THREE from './vendor/three.module.js';
+import { darkBackground } from './axes.js';
+import { COLORBAR_EXTRA, colorbarItem, drawColorbar, recordColorbar } from './colorbar.js';
+import { Recorder } from './figure.js';
 import { GeometryLayer, fetchLut } from './geometry.js';
 
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
@@ -279,18 +282,40 @@ export class SceneState {
 
   async start() {
     this.started = true;
-    for (const layer of this.objects.values()) {
-      if (layer.meta.visible) await this.load(layer);
+    // small objects some at a time, as each is a round trip; a large one gets the connection alone
+    const loading = [];
+    let previous = null, bytes = 0;
+    const oldest = async () => {
+      const { task, size } = loading.shift();
+      await task;
+      bytes -= size;
+    };
+    for (const layer of [...this.objects.values()]) {
+      const size = layer.meta.nbytes ?? 0;
+      while (loading.length && (loading.length >= 4 || bytes + size > 2 ** 20)) await oldest();
+      if (!layer.meta.visible) continue;  // hidden meanwhile
+      previous = this.load(layer, previous);
+      loading.push({ task: previous, size });
+      bytes += size;
     }
+    while (loading.length) await oldest();
     this.viewer.fitObjects();
   }
 
-  async load(layer) {
-    const loading = layer.load();
-    this.onChange();
+  async load(layer, before = null) {
+    const loading = layer.load(before);
+    this._objectChanged();
     await loading;
     this.viewer.dirty = true;
-    this.onChange();
+    this._objectChanged();
+  }
+
+  // the panel lists every object: once for many of them
+  _objectChanged() {
+    this.objectTimer ??= setTimeout(() => {
+      this.objectTimer = null;
+      this.onChange();
+    }, 100);
   }
 
   async upsertGeometry(meta, explicit) {
@@ -301,7 +326,7 @@ export class SceneState {
     if (source) {
       const keys = ['name', 'opacity', 'visible'];
       if (source.kind === meta.kind) {
-        keys.push(...{ mesh: ['lighting', 'dynamic_light', 'wireframe', 'edges', 'edge_color'], points: ['size', 'units', 'edl'], lines: ['width', 'units'] }[meta.kind]);
+        keys.push(...{ mesh: ['lighting', 'flat_shading', 'dynamic_light', 'wireframe', 'edges', 'edge_color'], points: ['size', 'units', 'edl'], lines: ['width', 'units'] }[meta.kind]);
         if (source.labels?.length && meta.labels?.length) keys.push('show_labels');
       }
       if (source.values && meta.values) keys.push('cmap', 'clim');
@@ -390,10 +415,13 @@ export class SceneState {
     this.failedPushes.push({ revision, error: error.message ?? String(error) });
   }
 
-  // Visible objects whose data failed to load: [{name, error}].
+  // Visible objects and slices whose data failed to load: [{name, error}].
   failed() {
-    return [...this.objects.values()].filter((l) => l.meta.visible && l.error)
-      .map((l) => ({ name: l.meta.name ?? l.meta.id, error: String(l.error) }));
+    const v = this.viewer;
+    return [...[...this.objects.values()].filter((l) => l.meta.visible && l.error)
+      .map((l) => ({ name: l.meta.name ?? l.meta.id, error: String(l.error) })),
+    ...(v.volume.error ? [{ name: 'volume rendering', error: v.volume.error.message }] : []),
+    ...v.sliceIds.map((name, slot) => ({ name, error: v.sliceError(slot) })).filter((s) => s.error)];
   }
 
   // What is still loading: slices not at the requested resolution, objects, other data.
@@ -402,7 +430,8 @@ export class SceneState {
     const slices = v.pos.filter((_, slot) => v.sliceLoading(slot)).length;
     const objects = [...this.objects.values()].filter((l) => l.updating || (l.meta.visible && !l.object && !l.error)).length
       + this.pendingGeometry.size;
-    const data = this.loadingData + (v.regionTimer ? 1 : 0) + v.layers.filter((_, k) => !v.preview[k]).length;
+    const data = this.loadingData + (v.regionTimer ? 1 : 0) + v.layers.filter((l, k) => !v.preview[k] && !v.previews.base?.parts[k]
+      && l.preview !== false).length + (v.volume.loading ? 1 : 0);  // of a large file it comes later
     return { slices, objects, data, total: slices + objects + data };
   }
 
@@ -415,13 +444,13 @@ export class SceneState {
     if (!Number.isInteger(revision) || !between(timeout, 0.01, 600)) {
       throw new Error('waitReady takes {revision: integer, timeout: seconds in (0, 600]}');
     }
-    const deadline = performance.now() + timeout * 1000;
+    const since = performance.now(), deadline = since + timeout * 1000;
     for (;;) {
       const pending = this.pending();
       if (this.serverRevision >= revision && !pending.total) {
         const failed = this.failed();
         if (failed.length) {
-          throw new Error('Objects failed to load: ' + failed.map((f) => `${f.name} (${f.error})`).join(', '));
+          throw new Error('Failed to load: ' + failed.map((f) => `${f.name} (${f.error})`).join(', '));
         }
         if (this.failedPushes.length) {
           throw new Error('Dataset changes not shown on this page: '
@@ -433,7 +462,8 @@ export class SceneState {
         throw new Error(`Page not ready after ${timeout} s: revision ${this.serverRevision} of ${revision}, `
           + `loading ${pending.slices} slices, ${pending.objects} objects, ${pending.data} other`);
       }
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      // often at first: most changes are there within a few ms, and a program waits after each
+      await new Promise((resolve) => setTimeout(resolve, Math.min(50, 2 + (performance.now() - since) / 5)));
     }
   }
 
@@ -458,7 +488,7 @@ export class SceneState {
       },
       axes: v.axes.state(),
       clip: v.clipState(),
-      volume: { ...v.volumeRender },
+      volume: { ...v.volume.options },
       slices: v.pos.map((index, slot) => {
         const axis = v.sliceAxes[slot];
         const visible = v.meshes[slot].visible;
@@ -466,7 +496,7 @@ export class SceneState {
         return {
           id: v.sliceIds[slot], axis, index, coordinate: this.axes[axis].origin + index * this.axes[axis].step, visible,
           factor: shown ? v.full[slot].factor : v.stride,
-          quality: shown && !v._needsRequest(slot) && !v.staging[slot] ? 'requested' : 'preview',
+          quality: shown && !v._needsRequest(slot) ? 'requested' : 'preview',
         };
       }),
       layers: v.layers.map(({ name, visible, cmap, clim, alpha, interp, excpt, range, encoding, overlay, classes }) =>
@@ -502,8 +532,8 @@ export class SceneState {
         if (o.kind !== 'mesh') item.units = o.units;
         if (o.labels) item.show_labels = o.show_labels;
         if (o.kind === 'mesh') {
-          Object.assign(item, { lighting: o.lighting, dynamic_light: o.dynamic_light, wireframe: o.wireframe,
-            edges: o.edges, edge_color: o.edge_color });
+          Object.assign(item, { lighting: o.lighting, flat_shading: o.flat_shading, dynamic_light: o.dynamic_light,
+            wireframe: o.wireframe, edges: o.edges, edge_color: o.edge_color });
           if (o.texture) item.interp = o.texture.interp;
         }
         if (o.values) Object.assign(item, { cmap: o.cmap, clim: o.clim });
@@ -634,7 +664,7 @@ export class SceneState {
       if (Object.keys(camera).length) v.setCameraState(camera, false);
       if (patch.axes) v.axes.set(patch.axes);
       if (patch.clip) v.setClip(patch.clip);
-      if (volume) v.setVolumeRender(volume);
+      if (volume) v.volume.set(volume);
       if (interaction.intersection_lines !== undefined) v.setLines(interaction.intersection_lines);
       if (interaction.line_color !== undefined) v.shared.uLineColor.value.set(interaction.line_color);
       if (interaction.line_width !== undefined) v.shared.uLineWidth.value = interaction.line_width;
@@ -715,7 +745,8 @@ export class SceneState {
         ...(layer?.meta.kind === 'points' || layer?.meta.kind === 'lines'
           ? { point: hit.index, value: Number.isFinite(layer.values?.[hit.index]) ? layer.values[hit.index] : null,
               attributes: layer.pickPoint(hit.index) }
-          : layer ? { face: hit.faceIndex, ...(layer.textureValues ? { value: layer.textureValue(hit.uv) } : {}) }
+          : layer ? { face: hit.faceIndex, ...(layer.textureValues ? { value: layer.textureValue(hit.uv) }
+            : layer.meta.per_face && layer.values ? { value: finite(layer.values[hit.faceIndex]) ? layer.values[hit.faceIndex] : null } : {}) }
             : (() => {
               const probe = v._probe(hit);
               // displayed values; the control server replaces them with exact source values
@@ -731,11 +762,19 @@ export class SceneState {
   }
 
   async capture({ wait_for_detail = false, max_size = 1024, format = 'jpeg',
-                  transparent = false, trim = false, padding = 12 } = {}) {
+                  transparent = false, trim = false, padding = 12, colorbar = false,
+                  dark_text = false, pixels = null } = {}) {
     if (!Number.isInteger(max_size) || !between(max_size, 64, 4096)) throw new Error('max_size must be 64–4096');
-    if (!['jpeg', 'png'].includes(format)) throw new Error('format must be jpeg or png');
-    if (transparent && format !== 'png') throw new Error('Transparent backgrounds require PNG');
+    if (!['jpeg', 'png', 'pdf'].includes(format)) throw new Error('format must be jpeg, png or pdf');
+    if (format === 'pdf') {
+      pixels ??= 2560;
+      if (!this.makePdf) throw new Error('A PDF is made by the server, which this page does not have; save a PNG');
+    }
+    if (pixels !== null && (!Number.isInteger(pixels) || !between(pixels, 256, 8000))) throw new Error('pixels must be 256–8000');
+    if (transparent && format === 'jpeg') throw new Error('Transparent backgrounds require PNG');
     if (!Number.isInteger(padding) || !between(padding, 0, 256)) throw new Error('padding must be 0–256');
+    if (![true, false, 'only'].includes(colorbar)) throw new Error("colorbar must be true, false or 'only'");
+    if (dark_text && !transparent) throw new Error('dark_text is for transparent images');
     const v = this.viewer;
     if (wait_for_detail) {
       await this.waitReady({ timeout: 10 }).catch((error) => {
@@ -748,9 +787,10 @@ export class SceneState {
     }
     const failed = this.failed();
     if (failed.length) {  // an image without them would look complete
-      throw new Error('Objects failed to load: ' + failed.map((f) => `${f.name} (${f.error})`).join(', ')
+      throw new Error('Failed to load: ' + failed.map((f) => `${f.name} (${f.error})`).join(', ')
         + '; hide or remove them to capture without them');
     }
+    if (pixels !== null) return this._picture({ pixels, format, transparent, trim, padding, colorbar, dark_text });
     const state = this.state();
     const ready = !state.pending.total && !this.failed().length;
     const source = document.createElement('canvas');
@@ -759,15 +799,21 @@ export class SceneState {
     const height = source.height = Math.max(1, Math.round(v.canvas.height * scale));
     const context = source.getContext('2d', { willReadFrequently: trim });
     const clearAlpha = v.renderer.getClearAlpha();
+    let bar = null;
     try {
+      v.darkText = dark_text;
       if (transparent || trim) v.renderer.setClearAlpha(0);
       v.render();
       context.drawImage(v.canvas, 0, 0, width, height);
+      // the orientation widget is in a corner: trimming would stop at it
       v.axes.drawTo(context, v.canvas.clientWidth, v.canvas.clientHeight, width / v.canvas.clientWidth,
-        { transparent });
+        { transparent, gizmo: !trim });
       v.axes.drawLabels(context, v.canvas.clientWidth, v.canvas.clientHeight, width / v.canvas.clientWidth,
         { transparent });
+      const item = colorbar && colorbarItem(v, this);
+      if (item) bar = { item, ink: darkBackground(v) ? '#e6e9ef' : '#222222' };
     } finally {
+      v.darkText = false;
       v.renderer.setClearAlpha(clearAlpha);
       v.dirty = true;
     }
@@ -784,10 +830,145 @@ export class SceneState {
       }
       output.drawImage(source, crop.x, crop.y, crop.width, crop.height, 0, 0, dest.width, dest.height);
     }
+    if (colorbar === 'only' && !bar) throw new Error('No colorbar is shown');
+    if (bar) dest = this._withColorbar(colorbar === 'only' ? null : dest, dest.height, bar, width / v.canvas.clientWidth, transparent);
     return {
       image: dest.toDataURL('image/' + format, 0.85), format, width: dest.width,
       height: dest.height, transparent, crop, ready, state,
     };
+  }
+
+  // An image `pixels` long on its longer side (the colorbar comes on top), whatever the size of
+  // the page: the slices are read as finely as it needs, then the scene is drawn again at that size.
+  // As a PDF, the 3D scene is an image in it; axes, text, grid and colorbar are lines and text.
+  async _picture({ pixels, format, transparent, trim, padding, colorbar, dark_text }) {
+    const v = this.viewer, W = v.canvas.clientWidth, H = v.canvas.clientHeight;
+    const options = { transparent, gizmo: !trim };
+    // the part of the view to show, in CSS px, from the frame the page draws now
+    const part = () => {
+      const clearAlpha = v.renderer.getClearAlpha();
+      try {
+        v.darkText = dark_text;
+        if (trim) v.renderer.setClearAlpha(0);
+        v.render();
+      } finally {
+        v.darkText = false;
+        v.renderer.setClearAlpha(clearAlpha);
+        v.dirty = true;
+      }
+      if (!trim) return { x: 0, y: 0, width: W, height: H };
+      const probe = document.createElement('canvas');
+      probe.width = W;
+      probe.height = H;
+      const context = probe.getContext('2d', { willReadFrequently: true });
+      context.drawImage(v.canvas, 0, 0, W, H);
+      v.axes.drawTo(context, W, H, 1, options);
+      v.axes.drawLabels(context, W, H, 1, options);
+      return contentBounds(context, W, H, padding);
+    };
+    const scaleOf = (box) => pixels / Math.max(box.width, box.height);
+    const alone = colorbar === 'only';
+    if (alone && !colorbarItem(v, this)) throw new Error('No colorbar is shown');
+    let ready = true;
+    if (!alone) try {
+      v.pictureScale = 4 * scaleOf(part());  // the scene is drawn up to 4 times larger, then reduced
+      v.scheduleRefine(0);
+      await this.waitReady({ timeout: 120 }).catch((error) => {
+        if (!error.message.startsWith('Page not ready')) throw error;
+        ready = false;  // with the slices as they are
+      });
+    } finally {
+      v.pictureScale = null;
+    }
+    const state = this.state();
+    const crop = part(), s = scaleOf(crop), bg = '#' + v.renderer.getClearColor(new THREE.Color()).getHexString();
+    let image, bar = null, figure = null, dest = null;
+    try {
+      v.darkText = dark_text;
+      // the colorbar alone is as tall as beside the picture, which is then not drawn
+      image = alone ? { width: 0, height: Math.round(crop.height * s) } : v.picture(crop, s);
+      const item = colorbar && colorbarItem(v, this);
+      if (item) bar = { item, ink: darkBackground(v) ? '#e6e9ef' : '#222222' };
+      const at = { ...options, origin: crop };
+      const paint = (context, picture) => {
+        v.axes.drawGrid(context, W, H, s, at);
+        picture();
+        v.axes.drawTo(context, W, H, s, at);
+        v.axes.drawLabels(context, W, H, s, at);
+      };
+      if (format === 'pdf') figure = this._figure(alone ? null : paint, image, bar, s, transparent ? null : bg);
+      else if (alone) dest = this._withColorbar(null, image.height, bar, s, transparent);
+      else {
+        dest = document.createElement('canvas');
+        dest.width = image.width;
+        dest.height = image.height;
+        const context = dest.getContext('2d');
+        if (!transparent) {
+          context.fillStyle = bg;
+          context.fillRect(0, 0, dest.width, dest.height);
+        }
+        paint(context, () => context.drawImage(image, 0, 0));
+        if (bar) dest = this._withColorbar(dest, dest.height, bar, s, transparent);
+      }
+    } finally {
+      v.darkText = false;
+      v.render();
+    }
+    const encode = (canvas, type) => new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('The browser could not make an image this large'))), type, 0.92);
+    });
+    const blob = figure ? await this.makePdf(alone ? null : await encode(image, 'image/png'), figure) : await encode(dest, 'image/' + format);
+    const url = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+    const { width, height } = figure ?? dest;
+    return { image: url, format, width, height, transparent, crop: trim ? crop : null, ready, state };
+  }
+
+  // What a PDF holds besides the picture (see figure.js), and where the picture goes. In pixels of
+  // the picture; scale: of them per CSS px. Without `paint` the colorbar alone.
+  _figure(paint, image, bar, scale, background) {
+    const record = new Recorder();
+    paint?.(record, () => record.image(0, 0, image.width, image.height));
+    let { width, height } = image;
+    if (bar) {
+      record.setTransform(scale, 0, 0, scale, 0, 0);
+      recordColorbar(record, bar.item, { height: this._barHeight(height, scale), ink: bar.ink }, (size) => {
+        const margin = 12, left = width / scale + margin;
+        width += (size.width + 2 * margin) * scale;
+        if (!paint) height = Math.round((size.height + 2 * margin) * scale);
+        return { x: left, y: (height / scale - size.height) / 2 };
+      });
+    }
+    return { width: Math.round(width), height, scale, background, ops: record.ops };
+  }
+
+  // The bar beside an image `height` pixels tall, in CSS px: with its title 90 % of the image.
+  _barHeight(height, scale) {
+    return Math.max(120, 0.9 * height / scale - COLORBAR_EXTRA);
+  }
+
+  // The colorbar of the page on the right of an image, or alone (image null) as tall as beside one
+  // of that `height`. scale: image pixels per CSS pixel, so its text is as large as that of the axes.
+  _withColorbar(image, height, { item, ink }, scale, transparent) {
+    const bar = document.createElement('canvas'), margin = Math.round(12 * scale);
+    const bg = '#' + this.viewer.renderer.getClearColor(new THREE.Color()).getHexString();
+    drawColorbar(bar, item, { height: this._barHeight(height, scale), dpr: scale, ink,
+      halo: transparent ? null : bg });
+    const left = image ? image.width : 0, out = document.createElement('canvas');
+    out.width = left + bar.width + 2 * margin;
+    out.height = Math.max(image ? height : 0, bar.height + 2 * margin);
+    const context = out.getContext('2d');
+    if (!transparent) {
+      context.fillStyle = bg;
+      context.fillRect(0, 0, out.width, out.height);
+    }
+    if (image) context.drawImage(image, 0, Math.round((out.height - height) / 2));
+    context.drawImage(bar, left + margin, Math.round((out.height - bar.height) / 2));
+    return out;
   }
 
   // Requests of the embed bridge, the comparison page and the server (for one page).
@@ -826,8 +1007,8 @@ export class SceneState {
         return this.pick(x, y);
       }
       case 'capture':
-        return this.capture(take(['wait_for_detail', 'max_size', 'format', 'transparent', 'trim', 'padding'],
-          'use capture({max_size, format, transparent, trim, padding})'));
+        return this.capture(take(['wait_for_detail', 'max_size', 'format', 'transparent', 'trim', 'padding', 'colorbar', 'dark_text', 'pixels'],
+          'use capture({max_size, pixels, format, transparent, trim, padding, colorbar, dark_text})'));
       default: throw new Error('Unknown command: ' + action);
     }
   }

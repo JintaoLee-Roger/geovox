@@ -1,5 +1,5 @@
-"""geovox: a browser viewer for seismic and other geoscience volumes, driven from Python. Read GUIDE.md first
-(``geovox.guide()`` prints it): the model, which method does what, and what not to do.
+"""geovox: a browser viewer for volumes (anything indexed like a NumPy array), meshes, lines and
+points, driven from Python. Read GUIDE.md first (``geovox.guide()`` prints it): the model, which method does what, and what not to do.
 
 * ``Viewer`` builds and serves; ``viewer.dataset(pane)`` -> ``Dataset`` changes the data
   and display shared by all pages; ``viewer.page(view_id)`` -> ``Page`` acts on one page.

@@ -35,7 +35,11 @@
     .head { font-weight: 600; overflow-wrap: anywhere; }
     .row { display: flex; align-items: center; gap: 7px; margin: 5px 0; min-height: 23px; }
     .layer + .layer { border-top: 1px solid var(--border); margin-top: 9px; padding-top: 8px; }
+    .sub { padding-left: 20px; }
     .lbl { flex: 0 0 38px; color: var(--muted); }
+    #colorbar-panel .lbl, .sub .lbl { flex-basis: 54px; }
+    #help .muted + .muted { margin-top: 8px; }
+    #help .muted + .muted ~ .muted { margin-top: 0; }
     .axis-name { flex-basis: 60px; overflow: hidden; text-overflow: ellipsis; }
     .lbl.sel { color: #d97706; font-weight: 700; }
     .drag { cursor: ew-resize; text-decoration: underline dotted; user-select: none; }
@@ -56,6 +60,10 @@
                border: 1px solid var(--border); background: var(--surface); padding: 5px 8px;
                pointer-events: none; font-variant-numeric: tabular-nums; color: var(--muted); }
     #loading progress { width: 120px; height: 8px; vertical-align: middle; margin-left: 6px; }
+    #credit { position: absolute; right: 12px; bottom: 8px; font-size: 11px; color: #7d8790; pointer-events: none; }
+    #credit a { color: inherit; font-weight: 600; text-decoration: none; pointer-events: auto; }
+    #credit a:hover { text-decoration: underline; }
+    #credit:not([hidden]) ~ #loading { bottom: 32px; }
     #readout span + span:not(:empty) { margin-left: 6px; }
     /* swipe view: the pane shows only its left or right part, so its boxes go to that side */
     .swipe-left #panel { left: 12px; right: auto; }
@@ -82,6 +90,7 @@
   </aside>
   <div id="notice" role="status">Connecting…</div>
   <canvas id="colorbar" aria-label="Colorbar" hidden></canvas>
+  <div id="credit" hidden>Powered by <a href="https://github.com/JintaoLee-Roger/geovox" target="_blank" rel="noopener" title="geovox — 3D viewer by Jintao Li">geovox</a></div>
   <div id="loading" role="status" hidden></div>
   <div id="readout" hidden><span id="probe-readout"></span><span id="selection"></span></div>
   <script type="module" src="./app.js"></script>

@@ -4,7 +4,7 @@ import importlib
 from contextlib import contextmanager
 
 _INSTALL = dict(
-    cigsegy='pip install cigsegy',
+    cigsegy='pip install "cigsegy>=1.2.1"',
     zarr='pip install zarr',
     lmdb='pip install lmdb numcodecs',
     numcodecs='pip install numcodecs',

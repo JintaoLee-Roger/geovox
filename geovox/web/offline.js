@@ -1,9 +1,40 @@
 // The page of an exported file (geovox/export.py): the page code is the same as the served one;
-// here its requests (fetch, WebSocket) are answered from the data in the file.
+// here its requests (fetch, WebSocket) are answered from the data in the file, or in the files
+// it shares with other pages (geovox/output/shared.py).
 (() => {
-  const bytes = (key) => {
+  const load = window.fetch.bind(window);
+  const loading = new Map();  // file -> its request, while it runs
+  const file = (name) => {
+    if (!loading.has(name)) {
+      const url = new URL(document.getElementById('gv:files').textContent + name, document.baseURI);
+      loading.set(name, load(url).then(async (response) => {
+        if (!response.ok) throw new Error(`${url.pathname}: ${response.status} ${response.statusText}`);
+        return new Uint8Array(await response.arrayBuffer());
+      }).finally(() => loading.delete(name)));
+    }
+    return loading.get(name);
+  };
+  // An entry of the page: base64, or several pieces of it and of files (@name).
+  const bytes = async (key) => {
     const e = document.getElementById('gv:' + key);
-    return e && Uint8Array.from(atob(e.textContent), (c) => c.charCodeAt(0));
+    if (!e) return null;
+    const pieces = await Promise.all(e.textContent.split(' ').map((piece) => (piece[0] === '@' ? file(piece.slice(1))
+      : Uint8Array.from(atob(piece), (c) => c.charCodeAt(0)))));
+    const out = new Uint8Array(pieces.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const p of pieces) {
+      out.set(p, at);
+      at += p.length;
+    }
+    return out;
+  };
+  const notice = document.getElementById('notice');
+  let failed = false;
+  const fail = (error) => {
+    failed = true;
+    notice.hidden = false;
+    notice.textContent = location.protocol === 'file:' && document.getElementById('gv:files')
+      ? 'This page keeps its data in other files: open it from a web server.' : `Cannot show this page: ${error.message}`;
   };
   const inflate = async (b) => new Uint8Array(await new Response(
     new Blob([b]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
@@ -42,14 +73,15 @@
 
   const reply = (b) => (b ? new Response(b) : new Response('', { status: 404 }));
   window.fetch = async (input) => {
+    if (/^(data|blob):/.test(input)) return load(input);  // made by the page itself, e.g. an image to save
     const { pathname, searchParams: query } = new URL(input);
     const [, kind, name, offset] = pathname.match(/\/(cmap|geometry)\/([^/]+)(?:\/(\d+))?$/) ?? [];
-    if (kind === 'cmap') return reply(bytes(`cmap/${decodeURIComponent(name)}`));
+    if (kind === 'cmap') return reply(await bytes(`cmap/${decodeURIComponent(name)}`));
     if (kind === 'geometry') {
-      const packed = bytes(`geometry/${decodeURIComponent(name)}${query.has('layer') ? `/${query.get('layer')}` : ''}`);
+      const packed = await bytes(`geometry/${decodeURIComponent(name)}${query.has('layer') ? `/${query.get('layer')}` : ''}`);
       return reply(packed && unpack(await inflate(packed)).subarray(+offset));
     }
-    return reply(pathname.endsWith('/preview') ? bytes(`preview/${query.get('name')}`) : null);
+    return reply(pathname.endsWith('/preview') ? await bytes(`preview/${query.get('name')}`) : null);
   };
 
   // a binary frame with some fields of its header set
@@ -69,29 +101,32 @@
     static OPEN = 1;
     readyState = 1;
     constructor() {
-      setTimeout(() => {
+      setTimeout(async () => {
         this.onopen();
         this.onmessage({ data: document.getElementById('gv:init').textContent });
-        for (let i = 0, b; (b = bytes(`lut/${i}`)); i++) this.onmessage({ data: b.buffer });
+        for (let i = 0, b; (b = await bytes(`lut/${i}`)); i++) this.onmessage({ data: b.buffer });
       });
     }
 
     send(text) {
       const { type, axis, index, slot = axis, req } = JSON.parse(text);
-      const frame = type === 'slice' && bytes(`slice/${axis}/${index}`);
-      if (frame) setTimeout(() => this.onmessage({ data: relabel(frame, { slot, req }) }));
+      if (type !== 'slice') return;
+      bytes(`slice/${axis}/${index}`).then((frame) => {
+        if (failed) notice.hidden = !(failed = false);  // it works again
+        if (frame) this.onmessage({ data: relabel(frame, { slot, req }) });
+      }).catch(fail);
     }
   };
 
   // A page opened from disk cannot import files: its modules are in the file too, as blobs
   // under the names an import map gives them.
   (async () => {
-    const code = JSON.parse(new TextDecoder().decode(await inflate(bytes('code'))));
+    const code = JSON.parse(new TextDecoder().decode(await inflate(await bytes('code'))));
     const map = document.createElement('script');
     map.type = 'importmap';
     map.textContent = JSON.stringify({ imports: Object.fromEntries(Object.entries(code).map(([name, source]) =>
       [name, URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))])) });
     document.head.append(map);
     await import('geovox/app.js');
-  })().catch((error) => { document.getElementById('notice').textContent = `Cannot show this file: ${error.message}`; });
+  })().catch(fail);
 })();

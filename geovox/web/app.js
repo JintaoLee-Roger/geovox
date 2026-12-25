@@ -1,4 +1,4 @@
-import { Connection, parseFrame } from './protocol.js';
+import { Connection, fetchPieces, parseFrame, pieces } from './protocol.js';
 import { GeovoxViewer } from './viewer.js';
 import { SceneState } from './scene.js';
 import { geometryProgress } from './geometry.js';
@@ -24,7 +24,7 @@ let firstPreview = false;
 let connected = false;  // as last told to an embedding page
 let statusText = 'Connecting…';
 let performanceText = '';
-const openSections = { slices: true };
+const openSections = { layers: true, slices: true };
 const pending = [];   // frames that arrive before the viewer is built
 const stats = { slices: 0 };
 const params = new URLSearchParams(location.search);
@@ -38,8 +38,9 @@ const embedOrigin = embedded && window.parent !== window ? params.get('parent_or
   : inComparison ? location.origin : null;
 let controls = params.get('controls') !== '0';  // Settings and the keys that change the display; also Viewer(controls=False)
 // embed options: which Settings sections to show, and whether the viewer takes keys
-// sections: view, slices, axes, clip, volume, layers, geometry, colorbar, export, details, shortcuts
+// sections: layers, slices, geometry, view, clip, volume, colorbar, axes, export, shortcuts, details
 const sections = params.get('sections') === null ? null : new Set(params.get('sections').split(',').filter(Boolean));
+let volumeUsed = Boolean(sections?.has('volume'));  // its settings appear once it has been switched on
 const keyboard = params.get('keyboard') !== '0';
 const rendering = Boolean(params.get('render'));  // headless render_scene page
 const storeKey = `geovox:view:${location.pathname}:${pane}`;
@@ -59,7 +60,9 @@ if (embedOrigin) {
         (error) => postEmbed({ type: 'geovox:embed-result', id, error: error.message }));
       return;
     }
-    commandQueue = commandQueue.then(async () => {
+    // a large picture may wait for its slices: the commands after it do not
+    const last = commandQueue, large = action === 'capture' && (args?.pixels || args?.format === 'pdf');
+    const run = last.then(async () => {
       try {
         if (!firstPreview) throw new Error('Viewer is not ready');
         if (!embedCommands.has(action)) throw new Error(`Unknown embed command ${action}; use the methods of embedViewer()`);
@@ -69,6 +72,7 @@ if (embedOrigin) {
         postEmbed({ type: 'geovox:embed-result', id, error: error.message });
       }
     });
+    if (!large) commandQueue = run;
   });
 }
 
@@ -120,10 +124,12 @@ function section(id, name, content) {
   return details;
 }
 
+let geometryStale = false;  // the list of objects changed while the panel was closed
 function setPanelOpen(open, { focus = false, announce = false } = {}) {
   const panel = $('#panel');
   const toggle = $('#settings-toggle');
   panel.hidden = !open || !controls;
+  if (geometryStale) syncGeometryPanel();
   toggle.hidden = inComparison || open || !controls;
   toggle.setAttribute('aria-expanded', String(open));
   if (focus && open) $('#settings-close').focus();
@@ -166,26 +172,97 @@ function updateColorbar() {
   const item = colorbarItem(viewer, scene);
   const dpr = window.devicePixelRatio || 1;
   const height = Math.round(0.75 * window.innerHeight);
-  const key = itemKey(item) + `|${dpr}|${height}`;
+  const ink = darkBackground(viewer) ? '#e6e9ef' : '#222222';
+  const key = itemKey(item) + `|${dpr}|${height}|${ink}`;
   if (key === colorbarKey) return;
   colorbarKey = key;
   canvas.hidden = !item;
   if (!item) return;
   const bg = init.view.bg ?? '#ffffff';
-  const bar = drawColorbar(canvas, item, { height, dpr, ink: darkBackground(viewer) ? '#e6e9ef' : '#222222', halo: bg });
+  const bar = drawColorbar(canvas, item, { height, dpr, ink, halo: bg });
   canvas.style.top = Math.round((window.innerHeight - bar.height) / 2 - bar.titleSpace) + 'px';
 }
 
 // Save the view as a figure: PNG, transparent background, cropped to the content.
-async function savePng() {
-  if (!scene) return;
-  const shot = await scene.capture({ wait_for_detail: true, max_size: 4096, format: 'png',
-    transparent: true, trim: true, padding: 12 });
-  el('a', { href: shot.image, download: `${fileStem()}.png` }).click();
+// Read again for every image: a page around this one can change them too.
+// theme: text for the page's background, else dark; pixels: of the longer side
+const IMAGE_PIXELS = [[640, '480p'], [960, '540p'], [1280, '720p'], [1920, '1080p'], [2560, '2K'], [3840, '4K'], [7680, '8K']];
+const imageOptions = { colorbar: true, theme: false, pixels: 2560 };
+function readImageOptions() {
+  try { Object.assign(imageOptions, JSON.parse(localStorage['geovox:image'] ?? '{}')); } catch { /* no storage */ }
+  if (!IMAGE_PIXELS.some(([n]) => n === imageOptions.pixels)) imageOptions.pixels = 2560;
+}
+readImageOptions();
+function keepImageOptions() {
+  try { localStorage['geovox:image'] = JSON.stringify(imageOptions); } catch { /* no storage */ }
+}
+
+// format: 'pdf' or 'png'; alone: the colorbar without the scene
+let savingImage = false;
+async function saveImage(format, alone = false) {
+  if (!scene || savingImage) return;
+  readImageOptions();
+  const buttons = [...document.querySelectorAll('#panel .save-image')];
+  const button = buttons.find((b) => b.dataset.format === (alone ? 'colorbar' : format)), label = button?.textContent;
+  savingImage = true;
+  buttons.forEach((b) => { b.disabled = true; });
+  if (button) button.textContent = 'Saving…';
+  try {
+    const shot = await scene.capture({ wait_for_detail: true, format, transparent: true, trim: true, padding: 12,
+      colorbar: alone ? 'only' : imageOptions.colorbar, dark_text: !imageOptions.theme,
+      pixels: imageOptions.pixels });
+    const url = URL.createObjectURL(await (await fetch(shot.image)).blob());
+    el('a', { href: url, download: `${fileStem()}${alone ? '-colorbar' : ''}.${format}` }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    if (!shot.ready) setStatus('Saved, but not every slice had loaded in full resolution', true);
+  } catch (error) {
+    setStatus(`Image not saved: ${error.message}`, true);
+  } finally {
+    savingImage = false;
+    buttons.forEach((b) => { b.disabled = false; });
+    if (button) button.textContent = label;
+    syncColorbarPanel();
+  }
+}
+
+// ---- Large data to the server, in parts (one message is limited), under a name of its own
+let uploads = 0;
+async function upload(blob) {
+  const id = `u${++uploads}`, part = 6 * 2 ** 20;
+  for (let at = 0; at < blob.size; at += part) {
+    const url = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob.slice(at, at + part));
+    });
+    conn.send({ type: 'upload', id, data: url.slice(url.indexOf(',') + 1) });
+  }
+  return id;
+}
+
+// The server makes the PDF of a picture (null: none) and what is drawn over it; the page fetches the file.
+const figureReplies = new Map();
+async function makePdf(picture, figure) {
+  if (!connected) throw new Error('not connected to the server');
+  const id = picture ? await upload(picture) : `u${++uploads}`;
+  const reply = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('the server did not answer')), 120000);
+    figureReplies.set(id, (m) => {
+      clearTimeout(timer);
+      if (m.error) reject(new Error(m.error));
+      else resolve(m);
+    });
+    conn.send({ type: 'figure', id, figure });
+  }).finally(() => figureReplies.delete(id));
+  const response = await fetch(`./export/${reply.key}`);
+  if (!response.ok) throw new Error('the PDF could not be fetched from the server');
+  return response.blob();
 }
 
 function fileStem() {
-  const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
+  const now = new Date();  // in local time
+  const stamp = new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace(/[-:T]/g, '');
   return `${String(init.name || 'geovox').replace(/[^\w.-]+/g, '_')}-${stamp}`;
 }
 
@@ -244,7 +321,7 @@ window.addEventListener('keydown', (event) => {
     || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's');
   if (save) {
     event.preventDefault();
-    savePng();
+    saveImage('png');
   }
 });
 
@@ -269,114 +346,7 @@ function buildPanel() {
   panel.replaceChildren();
 
   const volume = viewer.layers.length > 0;  // else only points and meshes
-  if (shown('view')) {
-    const scale = (a) => el('input', { type: 'number', step: 'any', id: `scale-${a}`, 'aria-label': `Stretch ${AXES[a]}`,
-      title: 'display stretch of this axis; negative flips it',
-      onchange: (e) => {
-        const s = viewer.axisScales.slice();
-        if (+e.target.value) s[a] = +e.target.value;
-        runUpdate({ camera: { axis_scales: s } });
-      } });
-    panel.append(section('view', 'View', el('div', {},
-      el('div', { className: 'row' }, el('span', { className: 'lbl' }, 'stretch'),
-        ...[0, 1, 2].flatMap((a) => [el('span', { className: 'muted' }, AXES[a]), scale(a)])),
-      el('button', { type: 'button', onclick: () => viewer.resetView() }, 'Reset view'))));
-  }
-  if (shown('slices') && volume) {
-    const sec = el('div');
-    const counts = [0, 0, 0];
-    const ordinals = [0, 0, 0];
-    for (const axis of viewer.sliceAxes) counts[axis]++;
-    viewer.sliceAxes.forEach((axis, slot) => {
-      const ordinal = ++ordinals[axis];
-      const name = scene.axes[axis].name + (counts[axis] > 1 ? ` ${ordinal}` : '');
-      const max = init.shape[axis] - 1;
-      const id = viewer.sliceIds[slot];
-      const move = (e) => runUpdate({ slices: [{ id, index: Math.min(Math.max(Math.round(+e.target.value), 0), max) }] });
-      const label = { id: `pos-${slot}`, 'aria-label': `${name} slice position`, onchange: move };
-      const num = init.stops  // an exported page: the positions it holds
-        ? el('select', { ...label, disabled: init.stops[axis].length < 2 }, ...init.stops[axis].map((k) => el('option', { value: k }, k)))
-        : el('input', { type: 'number', min: 0, max, ...label });
-      const vis = el('input', { type: 'checkbox', id: `vis-${slot}`, 'aria-label': `Show ${name} slice`,
-        onchange: (e) => runUpdate({ slices: [{ id, visible: e.target.checked }] }) });
-      sec.append(el('div', { className: 'row' }, vis, el('span', { className: 'lbl axis-name', title: name }, name), num,
-        el('span', { className: 'muted' }, `/ ${max}`)));
-    });
-    sec.append(el('label', { className: 'row' },
-      el('input', { type: 'checkbox', id: 'lines', onchange: (e) => runUpdate({ interaction: { intersection_lines: e.target.checked } }) }),
-      'Intersection lines'));
-    if (!init.stops) sec.append(el('label', { className: 'row' },
-      el('input', { type: 'checkbox', id: 'full-res-drag',
-        title: 'While dragging, wait for each full-resolution slice instead of showing the preview (fast with local or in-memory data)',
-        onchange: (e) => runUpdate({ interaction: { full_res_drag: e.target.checked } }) }),
-      'Full resolution while dragging'));
-    sec.append(el('label', { className: 'row' },
-      el('input', { type: 'checkbox', id: 'probe', onchange: (e) => runUpdate({ interaction: { probe: e.target.checked } }) }),
-      'Show values under the pointer'));
-    sec.append(el('label', { className: 'row' },
-      el('input', { type: 'checkbox', id: 'pick', onchange: (e) => runUpdate({ interaction: { pick: e.target.checked } }) }),
-      'Show the clicked position'));
-    sec.append(el('div', { className: 'row muted', id: 'mode' }));
-    panel.append(section('slices', 'Slices', sec));
-  }
-
-  if (shown('axes')) {
-    const axes = (change) => runUpdate({ axes: change });
-    const toggle = (id, key, text) => el('label', { className: 'row' },
-      el('input', { type: 'checkbox', id, onchange: (e) => axes({ [key]: e.target.checked }) }), text);
-    panel.append(section('axes', 'Axes', el('div', {},
-      toggle('axes-visible', 'visible', 'Show axes'),
-      el('div', { className: 'row' }, el('span', { className: 'lbl' }, 'numbers'),
-        el('select', { id: 'axes-labels', 'aria-label': 'Axis numbers', onchange: (e) => axes({ labels: e.target.value }) },
-          el('option', { value: 'coordinate' }, 'coordinates'), el('option', { value: 'index' }, 'sample indices'))),
-      volume ? toggle('axes-badges', 'badges', 'Slice position labels') : '',
-      toggle('axes-ticks', 'ticks', 'Ticks and axis names'),
-      volume ? toggle('axes-outlines', 'outlines', 'Slice outlines') : '',
-      toggle('axes-frame', 'frame', 'Box frame'),
-      toggle('axes-grid', 'grid', 'Grid on back faces'),
-      toggle('axes-gizmo', 'gizmo', 'Orientation widget'))));
-  }
-
-  if (shown('clip')) {
-    // a box of sample ranges; an empty field: no limit on that side
-    const range = (name) => {
-      const read = () => {
-        const lo = $(`#clip-${name}-lo`).value, hi = $(`#clip-${name}-hi`).value;
-        if (lo === '' && hi === '') return null;
-        return [lo === '' ? null : +lo, hi === '' ? null : +hi];
-      };
-      const input = (side) => el('input', { type: 'number', step: 'any', id: `clip-${name}-${side}`, placeholder: side === 'lo' ? 'min' : 'max',
-        'aria-label': `Clip ${name} ${side === 'lo' ? 'minimum' : 'maximum'}`,
-        onchange: () => runUpdate({ clip: { [name]: read() } }) });
-      return el('div', { className: 'row' }, el('span', { className: 'lbl' }, name), input('lo'), input('hi'));
-    };
-    panel.append(section('clip', 'Clip', el('div', {},
-      el('label', { className: 'row' }, el('input', { type: 'checkbox', id: 'clip-enabled',
-        onchange: (e) => runUpdate({ clip: { enabled: e.target.checked } }) }), 'Clip the scene to a box'),
-      range('x'), range('y'), range('z'),
-      el('label', { className: 'row' }, el('input', { type: 'checkbox', id: 'clip-slices',
-        onchange: (e) => runUpdate({ clip: { slices: e.target.checked } }) }), 'Clip the slices too'))));
-  }
-
-  if (shown('volume') && volume && !init.stops) {  // needs the preview: not in an exported page
-    const num = (id, label, min, max, step, read) => el('label', { className: 'row' }, el('span', { className: 'lbl' }, label),
-      el('input', { type: 'number', id, min, max, step, 'aria-label': `Volume rendering ${label}`,
-        onchange: () => runUpdate({ volume: read() }) }));
-    const ramp = () => ({ opacity: [+$('#volume-lo').value, +$('#volume-hi').value] });
-    panel.append(section('volume', 'Volume rendering', el('div', {},
-      el('label', { className: 'row' }, el('input', { type: 'checkbox', id: 'volume-enabled',
-        onchange: (e) => runUpdate({ volume: { enabled: e.target.checked } }) }), 'Render the volume'),
-      el('div', { className: 'row', title: 'opacity rises from the first to the second fraction of the clim range' },
-        el('span', { className: 'lbl' }, 'ramp'),
-        ...['lo', 'hi'].map((side) => el('input', { type: 'number', id: `volume-${side}`, min: 0, max: 1, step: 0.05,
-          'aria-label': `Volume rendering opacity ramp ${side === 'lo' ? 'start' : 'end'}`, onchange: () => runUpdate({ volume: ramp() }) }))),
-      num('volume-density', 'density', 0.01, 100, 0.05, () => ({ density: +$('#volume-density').value })),
-      el('label', { className: 'row' }, el('input', { type: 'checkbox', id: 'volume-symmetric',
-        onchange: (e) => runUpdate({ volume: { symmetric: e.target.checked } }) }), 'Symmetric (by |amplitude|)'),
-      el('label', { className: 'row' }, el('input', { type: 'checkbox', id: 'volume-invert',
-        onchange: (e) => runUpdate({ volume: { invert: e.target.checked } }) }), 'Low values opaque'))));
-  }
-
+  // most used first; what an option that is off would set stays out of sight
   if (shown('layers') && volume) {
     const layers = el('div');
     viewer.layers.forEach((layer) => {
@@ -429,17 +399,147 @@ function buildPanel() {
     });
     panel.append(section('layers', 'Layers', layers));
   }
+  if (shown('slices') && volume) {
+    const sec = el('div');
+    const counts = [0, 0, 0];
+    const ordinals = [0, 0, 0];
+    for (const axis of viewer.sliceAxes) counts[axis]++;
+    viewer.sliceAxes.forEach((axis, slot) => {
+      const ordinal = ++ordinals[axis];
+      const name = scene.axes[axis].name + (counts[axis] > 1 ? ` ${ordinal}` : '');
+      const max = init.shape[axis] - 1;
+      const id = viewer.sliceIds[slot];
+      const move = (e) => runUpdate({ slices: [{ id, index: Math.min(Math.max(Math.round(+e.target.value), 0), max) }] });
+      const label = { id: `pos-${slot}`, 'aria-label': `${name} slice position`, onchange: move };
+      const num = init.stops  // an exported page: the positions it holds
+        ? el('select', { ...label, disabled: init.stops[axis].length < 2 }, ...init.stops[axis].map((k) => el('option', { value: k }, k)))
+        : el('input', { type: 'number', min: 0, max, ...label });
+      const vis = el('input', { type: 'checkbox', id: `vis-${slot}`, 'aria-label': `Show ${name} slice`,
+        onchange: (e) => runUpdate({ slices: [{ id, visible: e.target.checked }] }) });
+      sec.append(el('div', { className: 'row' }, vis, el('span', { className: 'lbl axis-name', title: name }, name), num,
+        el('span', { className: 'muted' }, `/ ${max}`)));
+    });
+    sec.append(el('label', { className: 'row' },
+      el('input', { type: 'checkbox', id: 'lines', onchange: (e) => runUpdate({ interaction: { intersection_lines: e.target.checked } }) }),
+      'Intersection lines'));
+    if (!init.stops) sec.append(el('label', { className: 'row' },
+      el('input', { type: 'checkbox', id: 'full-res-drag',
+        title: 'While dragging, wait for each full-resolution slice instead of showing the preview (fast with local or in-memory data)',
+        onchange: (e) => runUpdate({ interaction: { full_res_drag: e.target.checked } }) }),
+      'Full resolution while dragging'));
+    sec.append(el('label', { className: 'row' },
+      el('input', { type: 'checkbox', id: 'probe', onchange: (e) => runUpdate({ interaction: { probe: e.target.checked } }) }),
+      'Show values under the pointer'));
+    sec.append(el('label', { className: 'row' },
+      el('input', { type: 'checkbox', id: 'pick', onchange: (e) => runUpdate({ interaction: { pick: e.target.checked } }) }),
+      'Show the clicked position'));
+    sec.append(el('div', { className: 'row muted', id: 'mode' }));
+    panel.append(section('slices', 'Slices', sec));
+  }
   if (shown('geometry') && scene.objects.size) panel.append(section('geometry', 'Geometry', el('div', { id: 'geometry-panel' })));
-  if (shown('colorbar')) panel.append(section('colorbar-settings', 'Colorbar', el('div', { id: 'colorbar-panel' })));
+  const view = [], axesBar = [], help = [];
+  if (shown('view')) {
+    const scale = (a) => el('input', { type: 'number', step: 'any', id: `scale-${a}`, 'aria-label': `Stretch ${AXES[a]}`,
+      title: 'display stretch of this axis; negative flips it',
+      onchange: (e) => {
+        const s = viewer.axisScales.slice();
+        if (+e.target.value) s[a] = +e.target.value;
+        runUpdate({ camera: { axis_scales: s } });
+      } });
+    view.push(
+      el('div', { className: 'row' }, el('span', { className: 'lbl' }, 'stretch'),
+        ...[0, 1, 2].flatMap((a) => [el('span', { className: 'muted' }, AXES[a]), scale(a)])),
+      el('button', { type: 'button', onclick: () => viewer.resetView() }, 'Reset view'));
+  }
+  if (shown('clip')) {
+    // a box of sample ranges; an empty field: no limit on that side
+    const range = (name) => {
+      const read = () => {
+        const lo = $(`#clip-${name}-lo`).value, hi = $(`#clip-${name}-hi`).value;
+        if (lo === '' && hi === '') return null;
+        return [lo === '' ? null : +lo, hi === '' ? null : +hi];
+      };
+      const input = (side) => el('input', { type: 'number', step: 'any', id: `clip-${name}-${side}`, placeholder: side === 'lo' ? 'min' : 'max',
+        'aria-label': `Clip ${name} ${side === 'lo' ? 'minimum' : 'maximum'}`,
+        onchange: () => runUpdate({ clip: { [name]: read() } }) });
+      return el('div', { className: 'row' }, el('span', { className: 'lbl' }, name), input('lo'), input('hi'));
+    };
+    view.push(
+      el('label', { className: 'row' }, el('input', { type: 'checkbox', id: 'clip-enabled',
+        onchange: (e) => runUpdate({ clip: { enabled: e.target.checked } }) }), 'Clip the scene to a box'),
+      el('div', { className: 'sub', id: 'clip-options' }, range('x'), range('y'), range('z'),
+        el('label', { className: 'row' }, el('input', { type: 'checkbox', id: 'clip-slices',
+          onchange: (e) => runUpdate({ clip: { slices: e.target.checked } }) }), 'Clip the slices too')));
+  }
+  if (shown('volume') && volume && !init.stops) {  // needs every sample: not in an exported page
+    const num = (id, label, min, max, step, read) => el('label', { className: 'row' }, el('span', { className: 'lbl' }, label),
+      el('input', { type: 'number', id, min, max, step, 'aria-label': `Volume rendering ${label}`,
+        onchange: () => runUpdate({ volume: read() }) }));
+    const ramp = () => ({ opacity: [+$('#volume-lo').value, +$('#volume-hi').value] });
+    view.push(
+      el('div', { id: 'volume-box' },
+        el('label', { className: 'row' }, el('input', { type: 'checkbox', id: 'volume-enabled',
+          onchange: (e) => runUpdate({ volume: { enabled: e.target.checked } }) }), 'Render the volume'),
+        el('div', { className: 'sub', id: 'volume-options' },
+          el('div', { className: 'row', title: 'opacity rises from the first to the second fraction of the clim range' },
+            el('span', { className: 'lbl' }, 'ramp'),
+            ...['lo', 'hi'].map((side) => el('input', { type: 'number', id: `volume-${side}`, min: 0, max: 1, step: 0.05,
+              'aria-label': `Volume rendering opacity ramp ${side === 'lo' ? 'start' : 'end'}`, onchange: () => runUpdate({ volume: ramp() }) }))),
+          num('volume-density', 'density', 0.01, 100, 0.05, () => ({ density: +$('#volume-density').value })),
+          el('label', { className: 'row' }, el('input', { type: 'checkbox', id: 'volume-symmetric',
+            onchange: (e) => runUpdate({ volume: { symmetric: e.target.checked } }) }), 'Symmetric (by |amplitude|)'),
+          el('label', { className: 'row' }, el('input', { type: 'checkbox', id: 'volume-invert',
+            onchange: (e) => runUpdate({ volume: { invert: e.target.checked } }) }), 'Low values opaque'))));
+  }
+  if (view.length) panel.append(section('view', 'View', el('div', {}, ...view)));
+  if (shown('colorbar')) {
+    axesBar.push(el('div', { className: 'row', id: 'colorbar-panel' }));
+  }
+  if (shown('axes')) {
+    const axes = (change) => runUpdate({ axes: change });
+    const toggle = (id, key, text) => el('label', { className: 'row' },
+      el('input', { type: 'checkbox', id, onchange: (e) => axes({ [key]: e.target.checked }) }), text);
+    axesBar.push(
+      toggle('axes-visible', 'visible', 'Show axes'),
+      el('div', { className: 'sub', id: 'axes-options' },
+        el('div', { className: 'row' }, el('span', { className: 'lbl' }, 'numbers'),
+          el('select', { id: 'axes-labels', 'aria-label': 'Axis numbers', onchange: (e) => axes({ labels: e.target.value }) },
+            el('option', { value: 'coordinate' }, 'coordinates'), el('option', { value: 'index' }, 'sample indices'))),
+        volume ? toggle('axes-badges', 'badges', 'Slice position labels') : '',
+        toggle('axes-ticks', 'ticks', 'Ticks and axis names'),
+        volume ? toggle('axes-outlines', 'outlines', 'Slice outlines') : '',
+        toggle('axes-frame', 'frame', 'Box frame'),
+        toggle('axes-grid', 'grid', 'Grid on back faces'),
+        toggle('axes-gizmo', 'gizmo', 'Orientation widget')));
+  }
+  if (axesBar.length) {
+    panel.append(section('axes', !shown('axes') ? 'Colorbar' : !shown('colorbar') ? 'Axes' : 'Axes and colorbar', el('div', {}, ...axesBar)));
+  }
   if (shown('export')) {
     const option = (key, label, choices) => el('label', { className: 'row' }, el('span', {}, label),
       el('select', { onchange: (e) => {
         exportOptions[key] = +e.target.value;
         syncExport();
       } }, ...choices.map(([value, text]) => el('option', { value, selected: value === exportOptions[key] }, text))));
+    const image = (key, label, title = '') => el('label', { className: 'row', title }, el('input', { type: 'checkbox', id: `image-${key}`,
+      checked: imageOptions[key], onchange: (e) => {
+        imageOptions[key] = e.target.checked;
+        keepImageOptions();
+      } }), label);
+    const save = (format, label, extra) => el('button', { type: 'button', className: 'save-image', 'data-format': format, onclick: () => saveImage(format), ...extra }, label);
     panel.append(section('export', init.stops ? 'Save image' : 'Save', el('div', {},
-      el('button', { type: 'button', onclick: () => savePng() }, 'Save PNG'),
-      el('div', { className: 'muted' }, 'Transparent background, empty margins trimmed. Shortcut: s or Ctrl+S'),
+      el('div', { className: 'row' }, el('span', { className: 'lbl' }, 'image'),
+        init.stops ? '' : save('pdf', 'PDF', { title: 'Save as a PDF. Axes, text and colorbar stay sharp at any size and can be edited; the 3D scene is an image' }),
+        save('png', 'PNG', { title: 'Save as a PNG. Shortcut: s or Ctrl+S' }),
+        save('colorbar', 'Colorbar', { id: 'save-colorbar', onclick: () => saveImage(init.stops ? 'png' : 'pdf', true),
+          title: init.stops ? 'The colorbar alone, as a PNG' : 'The colorbar alone, as a PDF: sharp at any size, with text that can be edited' })),
+      el('div', { className: 'muted' }, 'Transparent background, empty margins trimmed.'),
+      el('label', { className: 'row', title: 'Pixels of the longer side; the slices are read as finely as that needs' }, el('span', {}, 'resolution'),
+        el('select', { id: 'image-pixels', onchange: (e) => {
+          imageOptions.pixels = +e.target.value;
+          keepImageOptions();
+        } }, ...IMAGE_PIXELS.map(([n, name]) => el('option', { value: n, selected: n === imageOptions.pixels }, `${n} px (${name})`)))),
+      image('colorbar', 'With the colorbar'), image('theme', 'Text color as shown here', 'Off: dark text, for a light page'),
       ...(init.stops ? [] : [
         el('div', { className: 'row' }, el('button', { type: 'button', id: 'save-html', onclick: () => saveHtml() }, 'Save HTML'),
           el('span', { className: 'muted', id: 'export-size' })),
@@ -448,18 +548,19 @@ function buildPanel() {
         viewer.layers.some((l) => l.encoding === 'u8') ? option('bits', 'values', [[8, '8 bit'], [16, '16 bit (larger)']]) : '',
       ]))));
   }
+  if (shown('shortcuts') && keyboard) {
+    help.push(el('div', { className: 'muted' },
+      !volume ? 'Left drag: rotate · Right / middle / Shift+left drag: pan · Wheel: zoom · Space: reset view · z/Z: stretch z · f/F: field of view · s: save PNG'
+        : 'Left drag: rotate · Right / middle / Shift+left drag: pan · Wheel: zoom · Ctrl+left drag: move slice · d: toggle slice drag · Space: reset view · ←/→: select axis · ↑/↓, PgUp/PgDn: move slice · z/Z: stretch z · f/F: field of view · s: save PNG'));
+  }
   if (shown('details')) {
-    panel.append(section('diagnostics', 'View details', el('div', {},
+    help.push(
       el('div', { className: 'muted' }, init.shape.map(fmt).join(' × ')),
       el('div', { className: 'muted' }, gpuName()),
       init.stops ? '' : el('div', { className: 'muted', id: 'status' }, statusText),
-      el('div', { className: 'muted', id: 'perf' }, performanceText))));
+      el('div', { className: 'muted', id: 'perf' }, performanceText));
   }
-  if (shown('shortcuts') && keyboard) {
-    panel.append(section('shortcuts', 'Keyboard and mouse', el('div', { className: 'muted' },
-      !volume ? 'Left drag: rotate · Right / middle / Shift+left drag: pan · Wheel: zoom · Space: reset view · z/Z: stretch z · f/F: field of view · s: save PNG'
-        : 'Left drag: rotate · Right / middle / Shift+left drag: pan · Wheel: zoom · Ctrl+left drag: move slice · d: toggle slice drag · Space: reset view · ←/→: select axis · ↑/↓, PgUp/PgDn: move slice · z/Z: stretch z · f/F: field of view · s: save PNG')));
-  }
+  if (help.length) panel.append(section('help', 'Help', el('div', {}, ...help)));
   syncPanel();
   restorePanelFocus(panel, focused);
 }
@@ -508,14 +609,18 @@ function syncPanel(patch = null, source = null) {
     set(`clip-${name}-lo`, 'value', String(clip[name]?.[0] ?? ''));
     set(`clip-${name}-hi`, 'value', String(clip[name]?.[1] ?? ''));
   });
-  const vr = viewer.volumeRender;
+  const vr = viewer.volume.options;
   set('volume-enabled', 'checked', vr.enabled);
   set('volume-lo', 'value', String(vr.opacity[0]));
   set('volume-hi', 'value', String(vr.opacity[1]));
   set('volume-density', 'value', String(vr.density));
   set('volume-symmetric', 'checked', vr.symmetric);
   set('volume-invert', 'checked', vr.invert);
-  for (const e of document.querySelectorAll('#axes input:not(#axes-visible), #axes select')) e.disabled = !axes.visible;
+  set('axes-options', 'hidden', !axes.visible);
+  set('clip-options', 'hidden', !clip.enabled);
+  volumeUsed ||= vr.enabled;
+  set('volume-box', 'hidden', !volumeUsed);
+  set('volume-options', 'hidden', !vr.enabled);
   viewer.layers.forEach((layer, k) => {
     set(`layer-visible-${k}`, 'checked', layer.visible);
     const select = document.getElementById(`layer-cmap-${k}`);
@@ -541,24 +646,28 @@ function syncPanel(patch = null, source = null) {
 }
 
 function syncColorbarPanel() {
+  const saved = $('#save-colorbar');
+  if (saved) saved.disabled = !scene.colorbar;
   const box = $('#colorbar-panel');
   if (!box) return;
   const current = scene.colorbar ? `${scene.colorbar.kind}:${scene.colorbar.name}` : 'none';
   const options = [el('option', { value: 'none', selected: current === 'none' }, 'None'),
     ...scene.colorbarOptions().map((o) => el('option', { value: `${o.kind}:${o.name}`, selected: current === `${o.kind}:${o.name}` },
       o.label))];
-  box.replaceChildren(el('div', { className: 'row' }, el('select', {
+  box.replaceChildren(el('span', { className: 'lbl' }, 'colorbar'), el('select', {
     'aria-label': 'Colorbar',
     onchange: (e) => {
       const [kind, ...rest] = e.target.value.split(':');
       runUpdate({ colorbar: kind === 'none' ? null : rest.join(':') });
     },
-  }, ...options)));
+  }, ...options));
 }
 
 function syncGeometryPanel() {
   const box = $('#geometry-panel');
   if (!box) return;
+  geometryStale = $('#panel').hidden;  // many objects take a while: only when it can be seen
+  if (geometryStale) return;
   const focused = panelFocus(box);
   box.replaceChildren();
   const meshes = scene.meshLayers;
@@ -579,6 +688,8 @@ function syncGeometryPanel() {
       box.append(el('div', { className: 'row', role: 'group', 'aria-label': name },
         lightingToggle('Lighting', layer.meta.lighting,
           (on) => runUpdate({ objects: [{ id, lighting: on }] })),
+        ...(layer.meta.lighting ? [lightingToggle('Flat', layer.meta.flat_shading,
+          (on) => runUpdate({ objects: [{ id, flat_shading: on }] }))] : []),
         lightingToggle('Edges', layer.meta.edges,
           (on) => runUpdate({ objects: [{ id, edges: on }] })),
         lightingToggle('Wireframe', layer.meta.wireframe,
@@ -666,11 +777,12 @@ function onProbe(p) {
   const vals = p.values.map((v) => {
     const value = Array.isArray(v.value) ? `rgba(${v.value.join(', ')})`
       : v.label && !Number.isNaN(v.value) ? String(v.value) : fmt(v.value);
-    const note = { exact: '', quantized: ' (quantized)', decimated: ` (1/${v.factor})`, preview: ' (preview)' }[v.quality];
+    const note = { exact: '', quantized: ' (quantized)', decimated: ` (1/${v.factor})`,
+      lod: ` (mean, 1/${v.factor})`, preview: ' (preview)', unavailable: ' (loading)' }[v.quality];
     return `${v.name}: ${value}${note}`;
   }).join('  ·  ');
   const [x, y, z] = p.idx;
-  box.textContent = `x ${x}  y ${y}  z ${z}   |   ${vals}`;
+  box.textContent = `x ${x}  y ${y}  z ${z}   |   ${vals}${p.moving ? '  (moving)' : ''}`;
   syncReadout();
 }
 
@@ -725,92 +837,164 @@ function connectComparison() {
 // ---------------------------------------------------------------- previews
 // Fetched over HTTP by layer name: the browser cache revalidates them (ETag), so a reload,
 // a reconnect or a layer change transfers only what changed.
-let previewFactor = null;            // preview stage shown (multiple of the base stride)
+let previewFactor = null;            // stage of the base preview (multiple of its stride)
 const patchCount = new Map();        // layer name -> data changes received (staleness check)
 const changed = (name) => patchCount.set(name, (patchCount.get(name) ?? 0) + 1);
-// Box ([[lo, hi)] x 3) of the preview, null: the base preview.
-let previewRegion = null;            // the one wanted (loading or shown)
-let shownRegion = null;              // the one shown
-let previewTicket = 0;               // the latest load of all layers
+// The base preview is always kept; besides it there may be a finer one of a region, a box
+// ([[lo, hi)] x 3). The viewer uses that where it has all that is drawn.
+let previewRegion = null;            // the one wanted (loading or loaded)
+let shownRegion = null;              // the one loaded
+let baseTicket = 0;                  // the latest loads of all layers
+let regionTicket = 0;
 
 async function fetchPreview(name, factor, box) {
   const url = new URL('./preview', location.href);
   url.search = new URLSearchParams({ pane, name, factor, ...(box ? { box: box.flat().join(',') } : {}) }).toString();
-  const response = await fetch(url);
-  if (response.status === 404) return null;  // no such layer: removed, the page is told soon
-  if (!response.ok) throw new Error(`preview of ${name}: ${response.status}`);
-  return parseFrame(await response.arrayBuffer());
+  const body = await fetchPieces(url, { size: 2 ** 19 });  // always the same pieces: the browser keeps them
+  if (!(body instanceof Response)) return parseFrame(body.buffer);
+  if (body.status === 404) return null;  // no such layer: removed, the page is told soon
+  throw new Error(`preview of ${name}: ${body.status}`);
 }
 
-// Load the previews of `names` (default: all layers) at `factor` and show them together:
-// the base preview, or that of a region `box` (default: the region shown now).
-async function loadPreviews(factor, names = null, box = previewRegion) {
-  const list = names ?? viewer.layers.map((l) => l.name);
-  const seen = new Map(list.map((name) => [name, patchCount.get(name) ?? 0]));
-  const ticket = names ? previewTicket : ++previewTicket;
-  if (!names) previewRegion = box;
+// The previews of the layers `names`, as one frame for viewer.setPreview; null: no such layers.
+async function fetchPreviews(names, factor, box) {
   scene.loadingData++;  // wait_ready waits for it
   let frames;
   try {
-    frames = await Promise.all(list.map((name) => fetchPreview(name, box ? 1 : factor, box)));
-  } catch (error) {
-    if (!names && ticket === previewTicket) previewRegion = shownRegion;
-    throw error;
+    frames = await Promise.all(names.map((name) => fetchPreview(name, factor, box)));
   } finally {
     scene.loadingData--;
   }
-  if (!names && ticket !== previewTicket) return false;  // a newer load (another region) wins
   const parts = [];
   frames.forEach((frame, i) => {
     if (!frame) return;
-    const k = viewer.layers.findIndex((l) => l.name === list[i]);  // ids may have shifted meanwhile
-    if (k >= 0) parts.push({ ...frame.parts[0], layer: k });
+    const k = viewer.layers.findIndex((l) => l.name === names[i]);  // ids may have shifted meanwhile
+    if (k >= 0) parts.push({ ...frame.parts[0], layer: k, q: frame.q });
   });
-  if (!parts.length) return false;
-  const { stride, origin } = frames.find(Boolean);
-  if (names && previewFactor !== null && (String(box) !== String(shownRegion) || stride !== viewer.stride || String(origin) !== String(viewer.porigin))) {
-    return loadPreviews(previewFactor);  // one layer at another stage or region: load all alike
+  if (!parts.length) return null;
+  const { stride, origin = [0, 0, 0] } = frames.find(Boolean);
+  return { stride, origin, parts };
+}
+
+const shownLayers = () => viewer.previewLayers().map((k) => viewer.layers[k].name);
+const withPreview = () => viewer.layers.filter((l) => l.preview !== false).map((l) => l.name);  // else: still being read
+const sameGrid = (frame, shown) => shown && frame.stride === shown.stride && String(frame.origin) === String(shown.origin);
+// Call before fetching; then: the layers whose data changed since (what was fetched may miss it).
+function watchChanges(names) {
+  const seen = names.map((name) => patchCount.get(name) ?? 0);
+  return () => names.filter((name, i) => (patchCount.get(name) ?? 0) !== seen[i] && viewer.layers.some((l) => l.name === name));
+}
+
+// Load the base preview of `names` (default: all layers) at `factor` and show it.
+async function loadBase(factor, names = null) {
+  const list = names ?? withPreview();
+  const stale = watchChanges(list);
+  const ticket = names ? baseTicket : ++baseTicket;
+  if (!list.length) {
+    previewFactor = factor;
+    return true;
   }
-  viewer.setPreview({ stride, origin, parts });
+  const frame = await fetchPreviews(list, factor, null);
+  if (!frame || (!names && ticket !== baseTicket)) return false;  // a newer load wins
+  if (names && viewer.previews.base && !sameGrid(frame, viewer.previews.base)) return loadBase(previewFactor);  // another stage: load all alike
+  viewer.setPreview(frame);
   previewFactor = factor;
-  shownRegion = box;
-  // a change that arrived while fetching may be missing from what was fetched
-  const stale = list.filter((name) => (patchCount.get(name) ?? 0) !== seen.get(name)
-    && viewer.layers.some((l) => l.name === name));
-  if (stale.length) await loadPreviews(factor, stale);
+  if (stale().length) await loadBase(factor, stale());
   return true;
 }
 
-// The region (clip box) changed: load the preview it needs, if the one shown does not cover
-// it or is much coarser than it could be.
+// The layers that are shown without their preview of the region: hidden ones are not read.
+const withoutRegion = () => viewer.previewLayers().filter((k) => !viewer.previews.region?.parts[k]).map((k) => viewer.layers[k].name);
+
+// Load the finer preview of a region `box` for `names` (default: the layers that are shown); box
+// null: none.
+async function loadRegion(box, names = null) {
+  const ticket = names ? regionTicket : ++regionTicket;
+  if (!names) previewRegion = box;
+  if (!box) {
+    shownRegion = null;
+    viewer.setPreview(null, 'region');
+    return true;
+  }
+  const list = names ?? shownLayers();
+  if (!list.length) {  // read when one is shown
+    previewRegion = shownRegion;
+    return false;
+  }
+  const stale = watchChanges(list);
+  let frame;
+  try {
+    frame = await fetchPreviews(list, 1, box);
+  } catch (error) {
+    if (!names && ticket === regionTicket) previewRegion = shownRegion;
+    throw error;
+  }
+  if (!frame || ticket !== regionTicket) return false;  // another region is wanted by now
+  if (names && !sameGrid(frame, viewer.previews.region)) return loadRegion(previewRegion);
+  viewer.setPreview(frame, 'region');
+  shownRegion = box;
+  // changed or shown meanwhile
+  const rest = new Set([...stale(), ...withoutRegion().filter((name) => !list.includes(name))]);
+  if (rest.size) await loadRegion(box, [...rest]);
+  return true;
+}
+
+// Volume rendering reads its own data (volume.js).
+let volumeNotice = null;
+
+function volumeStatus() {
+  const { error, progress } = viewer.volume;
+  if (volumeNotice && volumeNotice !== error?.message && $('#notice').textContent === volumeNotice) $('#notice').hidden = true;
+  volumeNotice = error?.message ?? null;
+  if (error) setStatus(error.message, true);
+  else if (progress) setStatus(progress < 1 ? `Volume ${Math.round(progress * 100)} % read` : 'Volume read');
+}
+
+// Everything again: the layers or the connection are new.
+async function reloadPreviews() {
+  viewer.volume.update();
+  await loadBase(previewFactor ?? init.preview_factors[0]);
+  if (previewRegion) await loadRegion(previewRegion);
+  regionPreview();
+}
+
+// What is shown changed (the clip box): load a preview of it, if the base preview does not
+// cover it or is much coarser than it could be.
 function regionPreview() {
   if (!viewer.layers.length || previewFactor === null) return;
-  const box = viewer.regionBox();
   const strideOf = (b) => Math.max(1, Math.ceil(Math.max(...b.map(([lo, hi]) => hi - lo)) / init.preview_target));
-  const covers = (b) => b.every(([lo, hi], a) => lo <= box[a][0] && box[a][1] <= hi);
-  const ideal = strideOf(box);
-  const shown = viewer.pshape.map((n, a) => [viewer.porigin[a], viewer.porigin[a] + (n - 1) * viewer.stride + 1]);
-  const base = init.preview_box;
-  let load;
-  if (covers(shown) && viewer.stride <= ideal * 1.5) {
-    if (String(previewRegion) === String(shownRegion)) return;
-    load = loadPreviews(previewFactor, null, shownRegion);  // instead of the region being loaded
-  } else load = covers(base) && strideOf(base) <= ideal * 1.5
-    ? loadPreviews(init.preview_factors[init.preview_factors.length - 1], null, null)
-    : loadPreviews(1, null, box);
-  load.then((ok) => ok && setStatus(`preview 1/${viewer.stride} loaded`)).catch((error) => setStatus(error.message, true));
+  const inBase = (b) => b.every(([lo, hi], a) => init.preview_box[a][0] <= lo && hi <= init.preview_box[a][1]);
+  const shown = viewer.shownBox();  // slices the clip leaves whole need more than the region
+  let want = inBase(shown) ? viewer.regionBox() : shown;
+  const enough = strideOf(want) * 1.5;
+  const current = viewer.previews.region;
+  if (inBase(want) && strideOf(init.preview_box) <= enough) want = null;
+  else if (current && viewer.previewCovers(current, want) && current.stride <= enough) want = shownRegion;
+  if (String(want) === String(previewRegion)) {
+    if (want && want === shownRegion && withoutRegion().length) {  // a layer is shown again
+      loadRegion(want, withoutRegion()).catch((error) => setStatus(error.message, true));
+    }
+    return;
+  }
+  if (want && want === shownRegion) {  // instead of the region being loaded
+    ++regionTicket;
+    previewRegion = shownRegion;
+    return;
+  }
+  loadRegion(want).then((ok) => ok && setStatus(`preview 1/${viewer.stride} loaded`)).catch((error) => setStatus(error.message, true));
 }
 
 async function startPreviews() {
   const factors = init.preview_factors;
   try {
-    await loadPreviews(factors[0]);
+    await loadBase(factors[0]);
   } catch (error) {
     setStatus(error.message, true);
     return;
   }
+  viewer.volume.update();
   regionPreview();  // a clip restored or pushed before there was a preview
-  setStatus(viewer.layers.length ? `preview 1/${viewer.stride} loaded` : 'Connected');
+  setStatus(viewer.previews.base ? `preview 1/${viewer.stride} loaded` : 'Connected');
   if (!firstPreview) {
     firstPreview = true;
     $('#notice').hidden = true;
@@ -827,8 +1011,8 @@ async function startPreviews() {
   }
   if (factors.length > 1) {
     // the finer stage after the first slices, so they come first on a slow link
-    setTimeout(() => loadPreviews(factors[factors.length - 1])
-      .then(() => setStatus(`preview 1/${viewer.stride} loaded`))
+    setTimeout(() => loadBase(factors[factors.length - 1])
+      .then(() => viewer.previews.base && setStatus(`preview 1/${viewer.stride} loaded`))
       .catch((error) => setStatus(error.message, true)), 800);
   }
 }
@@ -840,10 +1024,11 @@ function showHint() {
   badge.textContent = matchMedia('(pointer: coarse)').matches ? 'Settings → Slices: move the slices'
     : 'Drag to rotate · Ctrl + drag a slice to move it (or ←/→ to select, ↑/↓ to move)';
   badge.hidden = false;
+  const hint = badge.textContent;
   const from = String(viewer.pos);
   const timer = setInterval(() => {
     if (String(viewer.pos) === from) return;
-    badge.hidden = true;
+    if (badge.textContent === hint) badge.hidden = true;  // not a message that came since
     clearInterval(timer);
   }, 500);
 }
@@ -946,19 +1131,27 @@ function reloadOnce(m) {
 function build(m) {
   init = m;
   if (init.view.controls === false) controls = false;
+  // a comparison page shows it once, for all its panes
+  $('#credit').hidden = init.view.credit === false || params.get('credit') === '0' || inComparison || rendering;
   const size = params.has('render') && params.get('size')?.match(/^(\d+)x(\d+)$/);  // an image of render_scene
   if (size) Object.assign($('#canvas').style, { width: `${size[1]}px`, height: `${size[2]}px` });
   viewer = new GeovoxViewer($('#canvas'), init, {
     keyboard, displayKeys: controls,
     // a slice the region leaves out is not drawn: not read either
     onSliceSettle: (slot, index, opts) => !viewer.sliceOutside(slot) && conn.requestSlice(viewer.sliceAxes[slot], index, { ...opts, slot }),
-    onRegionChange: () => regionPreview(),
+    onSliceLeave: (slot) => conn.send({ type: 'slice_moved', slot }),
+    onRegionChange: () => {
+      regionPreview();
+      viewer.volume.update();
+    },
     onProbe,
     onPosChange: (slot, index) => {
       const inp = $(`#pos-${slot}`);
       if (inp && inp !== document.activeElement) inp.value = index;
     },
   });
+  viewer.volume.onChange = volumeStatus;
+  pieces.busy = () => viewer.sliceAxes.some((_, slot) => viewer.sliceLoading(slot));
   window.geovoxviewer = viewer; // debugging handle
   scene = new SceneState(viewer, init, syncPanel, (p) => {
     $('#selection').textContent = p
@@ -975,6 +1168,7 @@ function build(m) {
     scheduleSave();
   });
   viewer.capture = (options) => scene.capture(options);
+  if (!init.stops) scene.makePdf = makePdf;
   viewer.onRender = updateColorbar;
   if (inComparison) {
     // swipe view: the other side draws a camera move in the same frame
@@ -999,9 +1193,7 @@ function build(m) {
   queuePush(restoreView);
   pushQueue.then(() => {
     // initial slices, at the resolution the current view needs
-    viewer.sliceAxes.forEach((axis, slot) => {
-      if (viewer.meshes[slot].visible) conn.requestSlice(axis, viewer.pos[slot], { ...viewer.sliceOpts(slot), slot });
-    });
+    viewer.sliceAxes.forEach((_, slot) => viewer.request(slot));
     return startPreviews();
   });
 }
@@ -1015,7 +1207,7 @@ async function catchUp(m) {
   const old = viewer.layers;
   const restarted = m.instance !== init.instance;  // revisions start again
   init = m;
-  scene.id = m.view_id;
+  scene.id = viewer.volume.viewId = m.view_id;
   const same = m.layers.length === old.length
     && m.layers.every((l, k) => l.uid === old[k].uid && l.encoding === old[k].encoding && l.scale === old[k].scale);
   if (!same) await resetLayers(m.layers);
@@ -1038,13 +1230,15 @@ async function catchUp(m) {
   await applyServerPatches(serverPatches(restarted ? 0 : scene.serverRevision));
   scene.serverRevision = m.revision;
   viewer._refetchSlices();
+  if (restarted) viewer.volume.drop();
+  viewer.volume.error = null;  // try again
   buildPanel();
   conn.send({ type: 'ready' });
   postEmbed({ type: 'geovox:embed-connection', connected: true, view_id: m.view_id });
   connected = true;
   setStatus('Reconnected');
   $('#notice').hidden = true;
-  await loadPreviews(previewFactor ?? init.preview_factors[0]);
+  await reloadPreviews();
 }
 
 function checkLayerCapacity() {
@@ -1069,11 +1263,12 @@ async function resetLayers(metas) {
       return rest;
     });
   const uid = scene.colorbar?.kind === 'layer' ? viewer.layers.find((l) => l.name === scene.colorbar.name)?.uid : undefined;
-  const rendered = viewer.volumeRender.layer;
+  const rendered = viewer.volume.options.layer;
   const renderedUid = viewer.layers.find((l) => l.name === rendered)?.uid;
-  viewer.resetLayers(metas);
+  viewer.resetLayers(metas);  // without their previews
+  shownRegion = null;
   // the layer of the volume rendering was removed: off, not another layer in its place
-  if (rendered != null && !uids.has(renderedUid)) viewer.setVolumeRender({ enabled: false, layer: null });
+  if (rendered != null && !uids.has(renderedUid)) viewer.volume.set({ enabled: false, layer: null });
   if (uid !== undefined && !viewer.layers.some((l) => l.uid === uid)) scene.colorbar = null;
   checkLayerCapacity();
   if (kept.length) await scene.apply({ layers: kept }, { source: 'system', missing: 'skip' });
@@ -1100,6 +1295,10 @@ const conn = new Connection({
   },
   lut: (f) => queuePush(() => handleFrame(f)),
   slice: (f) => handleFrame(f),
+  slice_failed: (m) => {
+    viewer.sliceFailed(m.slot, m.req, m.error);
+    setStatus(`${viewer.sliceIds[m.slot]} could not be read: ${m.error}`, true);
+  },
   scene_update: push((m) => applyServerPatches([[m.revision, m.patch, m.origin]], 'command')),
   slice_added: push((m) => {
     if (m.slot !== viewer.sliceAxes.length) return;
@@ -1118,21 +1317,33 @@ const conn = new Connection({
   region_changed: push(async (m) => {
     viewer.refreshBox(m.box);
     changed(m.layer);
-    if (previewFactor !== null && viewer.layers.some((l) => l.name === m.layer) && (shownRegion || previewRegion)) {
-      await loadPreviews(previewFactor, [m.layer]);
-    }
+    const k = viewer.layers.findIndex((l) => l.name === m.layer);
+    viewer.volume.changed(viewer.layers[k]?.uid, m.box);
+    if (previewRegion && viewer.previewLayers().includes(k)) await loadRegion(previewRegion, [m.layer]);
+    else viewer.dropRegionPart(k);
   }),
   layer_added: push((m) => {
     viewer.addLayer(m.layer);
     checkLayerCapacity();
     buildPanel();
-    if (previewFactor !== null) loadPreviews(previewFactor, [m.layer.name]).catch((error) => setStatus(error.message, true));
+    if (previewFactor === null) return;
+    Promise.all([loadBase(previewFactor, [m.layer.name]), previewRegion && shownLayers().includes(m.layer.name) && loadRegion(previewRegion, [m.layer.name])])
+      .catch((error) => setStatus(error.message, true));
+  }),
+  // the preview of a large file, read while the page was open already
+  preview_ready: push((m) => {
+    const layer = viewer.layers.find((l) => l.uid === m.layer.uid);
+    if (!layer) return;
+    Object.assign(layer, { preview: true, translucent: m.layer.translucent, range: m.layer.range });
+    viewer._updateSliceTransparency();
+    viewer.volume.update();
+    if (previewFactor !== null) loadBase(previewFactor, [layer.name]).catch((error) => setStatus(error.message, true));
   }),
   layers_reset: push(async (m) => {
     await resetLayers(m.layers);
     buildPanel();
     scheduleSave();
-    loadPreviews(previewFactor ?? init.preview_factors[0]).catch((error) => setStatus(error.message, true));
+    reloadPreviews().catch((error) => setStatus(error.message, true));
   }),
   geometry_changed: push((m) => {
     scene.upsertGeometry(m.object, m.explicit).then(buildPanel)
@@ -1153,6 +1364,7 @@ const conn = new Connection({
     buildPanel();
   }),
   export_ready: (m) => exportReady(m),
+  figure_ready: (m) => figureReplies.get(m.id)?.(m),
   message_reply: (m) => queuePush(() => messageReply(m)),
   // Viewer.batch(): the changes between these markers are shown together, once their data loaded
   batch_begin: () => queuePush(() => {
@@ -1172,6 +1384,10 @@ const conn = new Connection({
     commandQueue = commandQueue.then(async () => {
       try {
         const result = await scene.command(m.action, m.args);
+        if (result?.image?.length > 8e6) {  // too large for one message
+          const [, type] = /^data:([^;,]+)/.exec(result.image);
+          Object.assign(result, { image: null, image_type: type, image_upload: await upload(await (await fetch(result.image)).blob()) });
+        }
         conn.send({ type: 'scene_reply', id: m.id, result });
       } catch (error) {
         conn.send({ type: 'scene_reply', id: m.id, error: error.message });
@@ -1201,11 +1417,10 @@ function handleFrame(f) {
   if (f.type === 'preview_patch') {
     const name = viewer.layers[f.layer]?.name;
     if (name === undefined) return;
-    if (shownRegion) return;  // a patch is for the base preview; region_changed follows
     changed(name);
     // cannot be applied (no preview yet, other wire dtype): fetch the layer again
     if (!viewer.applyPreviewPatch(f) && previewFactor !== null) {
-      loadPreviews(previewFactor, [name]).catch((error) => setStatus(error.message, true));
+      loadBase(previewFactor, [name]).catch((error) => setStatus(error.message, true));
     }
   } else if (f.type === 'lut') {
     // a colormap this page has changed since is not overwritten (restored view)
@@ -1217,7 +1432,7 @@ function handleFrame(f) {
     if (viewer.setSliceFrame(f)) {
       stats.slices++;
       const lvl = f.factor === 1 ? 'full' : `1/${f.factor}`;
-      setStatus(`${AXES[f.axis]}=${f.index} ${f.stage === 'coarse' ? 'coarse' : 'final'} ${lvl} · ${(f.total_bytes / 1e3).toFixed(0)} KB · ${f.rtt_ms.toFixed(0)} ms (read ${f.read_ms.toFixed(0)})`);
+      setStatus(`${AXES[f.axis]}=${f.index} ${f.stage === 'coarse' ? 'coarse' : f.stage === 'lod' ? 'decimated' : f.final ? 'final' : 'reading'} ${lvl} · ${(f.total_bytes / 1e3).toFixed(0)} KB · ${f.rtt_ms.toFixed(0)} ms (read ${f.read_ms.toFixed(0)})`);
     }
   }
 }

@@ -26,6 +26,13 @@ def _triple(value, name, default, least=None):
     return out
 
 
+def check_lods(data):
+    """Data that name decimated copies (``lods``) must also say how to read them."""
+    if getattr(data, 'lods', ()) and not hasattr(data, 'read'):
+        raise ValueError(f'{type(data).__name__} has lods but no read(key, spacing), which returns data[key] from a '
+                         'copy of that spacing; see "Coarser copies" in the documentation')
+
+
 def on_grid(data, shape, origin=None, step=None, nodata=None):
     """``data`` as a volume of ``shape``: see ``OnGrid``. Unchanged when nothing needs changing."""
     placed = OnGrid(data, shape, origin, step, nodata)
@@ -40,9 +47,12 @@ class OnGrid:
     step: samples of the volume between two samples of the data, whole numbers of at least 1.
     nodata: the value that stands for "no value here", e.g. -9999.
 
-    A source may offer ``read_at(at, stride)``: the values at three index arrays; ``stride`` > 1
-    says that a decimated copy of that spacing is good enough.
+    A source may offer ``lods``, the spacings of the decimated copies it stores, and
+    ``read(key, spacing)``: ``data[key]``, for which a copy of that spacing is good enough; or
+    ``read_at(at, stride)``: the same for the values at three index arrays.
     """
+
+    wraps = True  # reads another source, ``data`` (see core.reads)
 
     def __init__(self, data, shape, origin=None, step=None, nodata=None, *, colors=False):
         self.data = data
@@ -98,6 +108,16 @@ class OnGrid:
         chunks = getattr(self.data, 'chunks', None)
         return tuple(int(c) * s for c, s in zip(chunks, self.step)) if chunks else None
 
+    @property
+    def lods(self):
+        """The spacings of decimated copies in the source, in samples of the volume."""
+        return tuple(f * min(self.step) for f in getattr(self.data, 'lods', ()))
+
+    @property
+    def stats(self):
+        """What the source says of its values, see ``Layer``."""
+        return getattr(self.data, 'stats', None)
+
     def probe(self):
         """Some full-resolution values when the source has them to offer (its previews are averaged)."""
         values = self.data.probe() if hasattr(self.data, 'probe') else None
@@ -116,6 +136,10 @@ class OnGrid:
         return out
 
     def __getitem__(self, key):
+        return self.read(key)
+
+    def read(self, key, spacing=None):
+        """``self[key]``; with ``spacing``, from a decimated copy that is that coarse."""
         key = key if isinstance(key, tuple) else (key,)
         key += (slice(None),) * (3 - len(key))
         wanted, drop = [], []
@@ -138,7 +162,11 @@ class OnGrid:
         else:
             at = [a[ok] for a, ok in zip(at, inside)]
             spacings = [int(np.abs(np.diff(a)).min()) for a in at if len(a) > 1]
-            block = self._clean(self._read(at, 1 if drop or not spacings else min(spacings)))
+            if spacing is not None:
+                stride = max(1, spacing // max(self.step))
+            else:
+                stride = 1 if drop or not spacings else min(spacings)
+            block = self._clean(self._read(at, stride))
             if all(ok.all() for ok in inside):
                 out = block
             else:
@@ -153,8 +181,9 @@ class OnGrid:
         at, back = zip(*(np.unique(a, return_inverse=True) for a in at))
         steps = [np.diff(a) for a in at]
         if all(len(s) == 0 or (s == s[0]).all() for s in steps):
-            block = np.array(self.data[tuple(slice(int(a[0]), int(a[-1]) + 1, int(s[0]) if len(s) else 1)
-                                             for a, s in zip(at, steps))])
+            key = tuple(slice(int(a[0]), int(a[-1]) + 1, int(s[0]) if len(s) else 1) for a, s in zip(at, steps))
+            coarse = stride > 1 and getattr(self.data, 'lods', ())
+            block = np.array(self.data.read(key, stride) if coarse else self.data[key])
         elif isinstance(self.data, np.ndarray):  # includes memory maps
             block = self.data[np.ix_(*at)]
         elif hasattr(self.data, 'oindex'):  # zarr

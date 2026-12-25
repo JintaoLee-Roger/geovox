@@ -6,6 +6,7 @@ Every function returns a dict that ``Viewer.add_mesh`` (or ``SceneClient.upsert_
 
 import numpy as np
 
+from ..core import reads
 from ..core.optional import needs
 from .sampling import sample_volume
 
@@ -112,8 +113,12 @@ def section(volume, path, *, z_range=None, z_step=1, cmap='gray', clim=None):
     zs = np.arange(z0, z1 + 1, z_step)
     ix = np.clip(np.rint(traces[:, 0]).astype(int), 0, volume.shape[0] - 1)
     iy = np.clip(np.rint(traces[:, 1]).astype(int), 0, volume.shape[1] - 1)
-    columns = np.stack([np.asarray(volume[a, b, z0:z1 + 1:z_step], dtype=np.float32)
-                        for a, b in zip(ix, iy)])
+    if isinstance(volume, np.ndarray):
+        columns = np.stack([np.asarray(volume[a, b, z0:z1 + 1:z_step], dtype=np.float32) for a, b in zip(ix, iy)])
+    else:
+        columns = np.empty((len(ix), len(zs)), np.float32)
+        for which, rows, cols, at in reads.columns(volume, ix, iy):
+            columns[which] = np.asarray(volume[rows, cols, z0:z1 + 1:z_step])[at]
     n0, n1 = columns.shape
     tx = np.repeat(traces[:, 0][:, None], n1, 1)
     ty = np.repeat(traces[:, 1][:, None], n1, 1)

@@ -115,6 +115,7 @@ OBJECT = dict(
     cmap=dict(CMAP, only='values'),
     clim=dict(CLIM, only='values'),
     lighting=dict(type='boolean', only='mesh'),
+    flat_shading=dict(type='boolean', only='mesh', doc='light every triangle evenly, not smoothly across their edges'),
     wireframe=dict(type='boolean', only='mesh', doc='draw only the triangle edges'),
     edges=dict(type='boolean', only='mesh', doc='triangle edges over the faces (show_edges)'),
     edge_color=dict(type='vector', length=3, min=0, max=1, only='mesh', doc='[r, g, b] of the edges'),
@@ -123,7 +124,7 @@ OBJECT = dict(
     dynamic_light=dict(type='boolean', only='mesh', doc='light follows the camera'),
     layers=dict(type='list', items=MESH_LAYER, only='mesh', doc='mesh value layers, by name'),
     labels=readonly('integer', 'number of labels'),
-    **{k: readonly('any') for k in ('kind', 'name', 'count', 'values', 'channels', 'loaded',
+    **{k: readonly('any') for k in ('kind', 'name', 'count', 'triangles', 'per_face', 'values', 'channels', 'loaded',
                                     'loading', 'error', 'nbytes', 'version', 'bounds')},
 )
 
@@ -139,14 +140,15 @@ CLIP = dict(
 )
 
 VOLUME = dict(
-    enabled=dict(type='boolean', doc='volume rendering: the layer drawn as a translucent cloud, ray marched'),
+    enabled=dict(type='boolean', doc='volume rendering: the layer drawn as a translucent cloud, ray marched, from '
+                 'every sample of the volume or of the clip box; an error when they do not fit on the graphics card'),
     layer=dict(type='string', nullable=True, doc='the volume layer rendered (its cmap and clim); null: the base'),
     opacity=dict(type='range', min=0, max=1, doc='[t0, t1]: opacity ramps up from t0 to t1 of the clim range '
                  '(0 = clim min, 1 = clim max), e.g. [0.7, 1] shows only high values'),
     symmetric=dict(type='boolean', doc='ramp on |value| around the middle of clim (seismic amplitude)'),
     invert=dict(type='boolean', doc='low values opaque instead of high'),
     density=dict(type='number', gt=0, max=100, doc='opacity per sample at the top of the ramp (default 0.1)'),
-    steps=dict(type='number', min=0.25, max=8, doc='samples per preview voxel along a ray (quality, default 1)'),
+    steps=dict(type='number', min=0.25, max=8, doc='steps per sample along a ray (quality, default 1)'),
 )
 
 PATCH = dict(

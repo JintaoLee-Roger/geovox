@@ -7,7 +7,7 @@ import * as THREE from './vendor/three.module.js';
 
 export const AXES_DEFAULTS = {
   visible: false, labels: 'coordinate', ticks: true, titles: true, badges: false,
-  outlines: false, frame: true, grid: true, gizmo: true, font_size: 12, decimals: 0,
+  outlines: false, frame: false, grid: true, gizmo: true, font_size: 12, decimals: 0,
 };
 
 const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
@@ -55,6 +55,7 @@ function luminance(color) {
 
 /** Whether the viewer's background is dark: text and lines over it are then light. */
 export function darkBackground(viewer) {
+  if (viewer.darkText) return false;  // an image for a light page, whatever this one shows
   return luminance(viewer.renderer.getClearColor(new THREE.Color())) <= 0.5;
 }
 
@@ -303,13 +304,13 @@ export class Axes {
 
   // labels of points and lines (show_labels), with or without the axes: above the scene,
   // a label that would overlap one already drawn is left out
-  drawLabels(ctx, W, H, s, { transparent = false } = {}) {
+  drawLabels(ctx, W, H, s, { transparent = false, origin = { x: 0, y: 0 } } = {}) {
     const objects = (this.viewer.geometryGroup?.children ?? []).filter((o) =>
       o.visible && o.userData.showLabels && o.userData.labels?.length);
     if (!objects.length) return;
     const theme = this.theme(), fs = this.options.font_size, camera = this.viewer.camera;
     ctx.save();
-    ctx.setTransform(s, 0, 0, s, 0, 0);
+    ctx.setTransform(s, 0, 0, s, -origin.x * s, -origin.y * s);
     ctx.font = `600 ${fs}px ${FONT}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
@@ -339,10 +340,40 @@ export class Axes {
     ctx.restore();
   }
 
+  // The grid on the back faces, drawn below a picture of the scene (on the page it is part of the
+  // 3D scene). Behind everything in the box, so nothing has to be hidden from it.
+  drawGrid(ctx, W, H, s, { origin = { x: 0, y: 0 } } = {}) {
+    if (!this.options.visible || !this.grid?.visible) return;
+    const { camera, group } = this.viewer, position = this.grid.geometry.attributes.position;
+    const near = -1.001 * camera.near;
+    const ends = [new THREE.Vector3(), new THREE.Vector3()];
+    ctx.save();
+    ctx.setTransform(s, 0, 0, s, -origin.x * s, -origin.y * s);
+    ctx.strokeStyle = '#' + this.gridMaterial.color.getHexString();
+    ctx.globalAlpha = this.gridMaterial.opacity;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i < position.count; i += 2) {
+      ends.forEach((p, j) => group.localToWorld(p.fromBufferAttribute(position, i + j)).applyMatrix4(camera.matrixWorldInverse));
+      const [p, q] = ends;
+      if (p.z > near && q.z > near) continue;  // behind the camera
+      if (p.z > near) p.lerp(q, (near - p.z) / (q.z - p.z));
+      else if (q.z > near) q.lerp(p, (near - q.z) / (p.z - q.z));
+      ends.forEach((v, j) => {
+        v.applyMatrix4(camera.projectionMatrix);
+        ctx[j ? 'lineTo' : 'moveTo']((v.x + 1) / 2 * W, (1 - v.y) / 2 * H);
+      });
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
   // draw the text layer on ctx at s device pixels per CSS pixel (a capture: its own scale);
-  // transparent: no background to outline the text with
-  drawTo(ctx, W, H, s, { transparent = false } = {}) {
-    const o = this.options, theme = this.theme(), layout = this.layout;
+  // transparent: no background to outline the text with; gizmo false: leave out the
+  // orientation widget, whatever the option says; origin: the point of the view (CSS px) at the
+  // top left of ctx, for a picture of a part of it
+  drawTo(ctx, W, H, s, { transparent = false, gizmo: widget = true, origin = { x: 0, y: 0 } } = {}) {
+    const o = { ...this.options, gizmo: this.options.gizmo && widget }, theme = this.theme(), layout = this.layout;
     if (!o.visible || !layout) return;
     const px = (v) => Math.round(v * s) / s;
     const fs = o.font_size;
@@ -364,7 +395,7 @@ export class Axes {
       return { x: x + ax - 3, y: y + ay - 3, w: w + 6, h: h + 6 };
     };
     ctx.save();
-    ctx.setTransform(s, 0, 0, s, 0, 0);
+    ctx.setTransform(s, 0, 0, s, -origin.x * s, -origin.y * s);
     const occupied = [];
     const gizmo = { x: GIZMO.margin, y: H - GIZMO.margin - GIZMO.size, w: GIZMO.size, h: GIZMO.size };
     if (o.gizmo) occupied.push(gizmo);

@@ -13,9 +13,9 @@ _layer_versions = itertools.count(1)
 MAX_MESH_LAYERS = 8  # per mesh, as drawn by the browser (one vertex attribute and texture each)
 
 
-def mesh_layer(count, name, values, *, previous=None, cmap=None, clim=None, alpha=None, visible=None):
-    """(meta, payload) of a mesh layer: per-vertex ``values`` colored by ``cmap`` / ``clim``,
-    drawn over the mesh's own colors with opacity ``alpha`` times the colormap's alpha
+def mesh_layer(count, name, values, *, per_face=False, previous=None, cmap=None, clim=None, alpha=None, visible=None):
+    """(meta, payload) of a mesh layer: ``values``, one for each of the ``count`` vertices (or
+    triangles: ``per_face``), colored by ``cmap`` / ``clim``, drawn over the mesh's own colors with opacity ``alpha`` times the colormap's alpha
     (e.g. ``colormaps.with_alpha(..., hide='min')``); NaN = not drawn there. Colors are
     looked up per pixel, so a 0/1 mask keeps a sharp edge. Style not given keeps the
     replaced layer's (``previous``), else cmap 'jet', clim = value range, alpha 1."""
@@ -23,7 +23,7 @@ def mesh_layer(count, name, values, *, previous=None, cmap=None, clim=None, alph
         raise ValueError('layer name must be a nonempty string')
     values = np.asarray(values, dtype='<f4')
     if values.shape != (count,):
-        raise ValueError(f'layer values must have shape ({count},), one per vertex')
+        raise ValueError(f'layer values must have shape ({count},), one per {"triangle" if per_face else "vertex"}')
     finite = values[np.isfinite(values)]
     value_range = [float(finite.min()), float(finite.max())] if len(finite) else [0.0, 1.0]
     previous = previous or {}
@@ -38,7 +38,7 @@ def mesh_layer(count, name, values, *, previous=None, cmap=None, clim=None, alph
         raise ValueError('alpha must be in [0, 1]')
     visible = bool(visible if visible is not None else previous.get('visible', True))
     meta = dict(name=name, cmap=cmap, clim=clim, range=value_range, alpha=alpha, visible=visible,
-                version=next(_layer_versions), nbytes=values.nbytes)
+                per_face=bool(per_face), version=next(_layer_versions), nbytes=values.nbytes)
     return meta, values.tobytes()
 
 
@@ -63,17 +63,22 @@ def texture_bytes(texture):
     raise ValueError('texture must be a 2D array of values or an (h, w, 3|4) image')
 
 
-def polylines(lines, **per_vertex):
+def polylines(lines, segments=None, **per_vertex):
     """``(vertices, segments, per_vertex)`` of one polyline ``(n, 3)`` or a list of them.
-    Per-vertex arrays (values, colors, attributes) may be given per line, as a list."""
+    Per-vertex arrays (values, colors, attributes) may be given per line, as a list.
+    With ``segments`` (m, 2), ``lines`` are the vertices they join."""
+    if segments is not None:
+        if isinstance(lines, (list, tuple)) and len(lines) and np.ndim(lines[0]) != 1:
+            raise ValueError('with segments, give one (n, 3) array of vertices, not a list of lines')
+        return np.asarray(lines), segments, {k: v for k, v in per_vertex.items() if v is not None}
     single = not isinstance(lines, (list, tuple)) or (len(lines) and np.ndim(lines[0]) == 1)
     parts = [np.asarray(lines)] if single else [np.asarray(part) for part in lines]
     if not parts or any(p.ndim != 2 or p.shape[1:] != (3,) or len(p) < 2 for p in parts):
         raise ValueError('a line is an (n, 3) array of n >= 2 vertices; give one or a list of them')
     sizes = [len(p) for p in parts]
-    starts = np.cumsum([0] + sizes[:-1])
-    segments = np.concatenate([np.stack([s + np.arange(n - 1), s + np.arange(1, n)], -1)
-                               for s, n in zip(starts, sizes)])
+    ends = np.cumsum(sizes)
+    start = np.delete(np.arange(ends[-1]), ends - 1)  # every vertex but the last of each line
+    segments = np.stack([start, start + 1], -1)
 
     def joined(value):
         if (not single and isinstance(value, (list, tuple)) and len(value) == len(parts)
@@ -89,6 +94,14 @@ def polylines(lines, **per_vertex):
     return np.concatenate(parts), segments, out
 
 
+def _faces(faces, n):
+    faces = np.asarray(faces)
+    if (faces.ndim != 2 or faces.shape[1] != 3 or not len(faces) or faces.dtype.kind not in 'iu'
+            or faces.min() < 0 or faces.max() >= min(n, 2**32)):
+        raise ValueError(f'faces must be (m, 3) indices of the {n} vertices')
+    return faces.astype('<u4', copy=False)
+
+
 RECENT_BYTES = 16 << 20  # of older versions kept per object
 
 
@@ -97,8 +110,12 @@ class Geometry:
     meta: dict
     payload: bytes
     exact: np.ndarray = None  # float64 positions, when float32 cannot hold them (map coordinates)
-    recent: list = field(default_factory=list)  # [(version, payload)] before the last update_arrays
+    recent: list = field(default_factory=list)  # [(version, payload, parts)] before the last update_arrays
     layers: dict = field(default_factory=dict)  # mesh layers: name -> (meta, payload)
+
+    def per_face(self):
+        """Whether something of a mesh is given per triangle, so that their order counts."""
+        return bool(self.meta.get('per_face')) or any(m['per_face'] for m, _ in self.layers.values())
 
     def bounds(self):
         p = self.positions()
@@ -109,10 +126,10 @@ class Geometry:
             return self.exact
         return np.frombuffer(self.payload, '<f4', 3 * self.meta['count']).reshape(-1, 3).astype(np.float64)
 
-    def keep_version(self, version, payload):
+    def keep_version(self, version, payload, parts):
         """Keep what an update replaced: pages that are still reading it can finish."""
-        self.recent.append((version, payload))
-        while sum(len(p) for _, p in self.recent) > RECENT_BYTES:
+        self.recent.append((version, payload, parts))
+        while sum(len(p) for _, p, _ in self.recent) > RECENT_BYTES:
             del self.recent[0]
 
     def move_origin(self, origin):
@@ -121,19 +138,23 @@ class Geometry:
         self.payload, self.exact = moved + self.payload[len(moved):], None
 
     def parts(self):
-        """Byte ranges of the arrays in the payload: 'positions', 'colors', 'values',
-        'attribute:<name>' (the order of ``build``)."""
+        """Byte ranges of the arrays in the payload: 'positions', 'faces' or 'segments', 'colors', 'values',
+        'attribute:<name>' (the order of ``build``). Colors and values are per vertex, or per
+        triangle (meta 'per_face')."""
         m, n = self.meta, self.meta['count']
         out = {'positions': (0, 12 * n)}
         at = 12 * n + 4 * (3 * m['triangles'] + 2 * m.get('segments', 0))
-        size = n * m['channels']
+        if at > 12 * n:
+            out['faces' if m['triangles'] else 'segments'] = (12 * n, at)
+        k = m['triangles'] if m.get('per_face') else n
+        size = k * m['channels']
         if size:
             out['colors'] = (at, at + size)
         at += size + (-size) % 4
         texture = m.get('texture')
         if m['values'] and not texture:
-            out['values'] = (at, at + 4 * n)
-            at += 4 * n
+            out['values'] = (at, at + 4 * k)
+            at += 4 * k
         for key in m['attributes']:
             out['attribute:' + key] = (at, at + 4 * n)
             at += 4 * n
@@ -144,34 +165,56 @@ class Geometry:
             out['texture'] = (at, at + 4 * h * w)  # float32 values or RGBA bytes
         return out
 
-    def update_arrays(self, *, positions=None, values=None, colors=None, attributes=None,
-                      uv=None, texture=None, origin=None):
-        """Replace arrays of the object in place (same vertex count and topology); returns
-        the names of the parts written (see ``parts``). ``origin``: positions are stored
-        relative to it (a scene without a volume)."""
+    def update_arrays(self, *, positions=None, faces=None, values=None, colors=None, face_values=None,
+                      face_colors=None, attributes=None, uv=None, texture=None, origin=None):
+        """Replace arrays of the object in place; returns the names of the parts written (see
+        ``parts``). Vertex count and topology stay, unless a mesh gets new ``faces``: then its
+        numbers of triangles and vertices may change, and arrays that go with a changed number have
+        to be given as well. ``origin``: positions are stored relative to it (a scene without a volume)."""
         m, n, ranges = self.meta, self.meta['count'], self.parts()
         writes = {}
         if positions is not None:
-            p = np.asarray(positions, dtype=np.float64)
-            if p.shape != (n, 3) or not np.isfinite(p).all():
-                raise ValueError(f'positions must be finite with shape ({n}, 3), the vertex count; '
-                                 'a different count needs an upsert')
-            writes['positions'] = (p if origin is None else p - origin).astype('<f4')
+            p = np.asarray(positions)
+            if p.dtype.kind not in 'fiu':
+                p = p.astype(np.float64)
+            if p.ndim != 2 or p.shape[1] != 3 or not len(p) or not np.isfinite(p).all():
+                raise ValueError('positions must be finite with shape (n, 3)')
+            if len(p) != n and faces is None:
+                raise ValueError(f'positions must have shape ({n}, 3), the vertex count; another count needs '
+                                 + ('the new faces as well' if m['kind'] == 'mesh' else 'an upsert'))
+            n = len(p)
+            # subtracted in float64, which map coordinates need, but without a float64 copy of all
+            writes['positions'] = p.astype('<f4') if origin is None else np.subtract(
+                p, origin, out=np.empty(p.shape, '<f4'), dtype=np.float64, casting='same_kind')
+        triangles = m['triangles']
+        if faces is not None:
+            if m['kind'] != 'mesh':
+                raise ValueError('faces are for meshes')
+            writes['faces'] = _faces(faces, n)
+            triangles = len(writes['faces'])
+        per_face = bool(m.get('per_face'))
+        if any(a is not None for a in ((values, colors) if per_face else (face_values, face_colors))):
+            raise ValueError('this mesh has its values or colors per triangle: give face_values or face_colors' if per_face
+                             else 'this object has no values or colors per triangle; upsert the mesh with them first')
+        values = values if face_values is None else face_values
+        colors = colors if face_colors is None else face_colors
+        k, one = (triangles, 'triangle') if per_face else (n, 'vertex')
+        self._check_counts(n, triangles, dict(values=values, colors=colors, uv=uv, attributes=attributes))
         if values is not None:
             if m.get('texture'):
                 raise ValueError('this mesh is colored by its texture; give texture=')
             if not m['values']:
                 raise ValueError('this object is not colored by values; upsert it with values first')
             v = np.asarray(values, dtype='<f4')
-            if v.shape != (n,):
-                raise ValueError(f'values must have shape ({n},), one per vertex')
+            if v.shape != (k,):
+                raise ValueError(f'values must have shape ({k},), one per {one}')
             writes['values'] = v
         if colors is not None:
             if not m['channels']:
-                raise ValueError('this object has no per-vertex colors; upsert it with colors first')
+                raise ValueError('this object has no colors per vertex or triangle; upsert it with them first')
             c = np.asarray(colors, dtype=np.float32)
-            if c.shape != (n, m['channels']) or not np.isfinite(c).all() or c.min() < 0 or c.max() > 1:
-                raise ValueError(f'colors must be ({n}, {m["channels"]}) in [0, 1]')
+            if c.shape != (k, m['channels']) or not np.isfinite(c).all() or c.min() < 0 or c.max() > 1:
+                raise ValueError(f'colors must be ({k}, {m["channels"]}) in [0, 1]')
             writes['colors'] = np.rint(c * 255).astype(np.uint8)
         for key, samples in (attributes or {}).items():
             if 'attribute:' + str(key) not in ranges:
@@ -199,25 +242,48 @@ class Geometry:
                 if value_range is not None:
                     m['range'] = value_range
         if not writes:
-            raise ValueError('give positions, values, colors, attributes, uv or texture')
-        payload = bytearray(self.payload)
-        for part, array in writes.items():
-            start, stop = ranges[part]
-            payload[start:stop] = array.tobytes()
-        self.payload, self.exact = bytes(payload), None
+            raise ValueError('give positions, faces, values, colors, attributes, uv or texture')
+        out = []
+        for part, (start, stop) in ranges.items():
+            out.append(self.payload[start:stop] if part not in writes else writes[part].tobytes())
+            if part == 'colors':
+                out.append(bytes(-len(out[-1]) % 4))
+        m.update(count=n, triangles=triangles)
+        self.payload, self.exact = b''.join(out), None
+        m['nbytes'] = len(self.payload)
         if 'values' in writes:
             finite = writes['values'][np.isfinite(writes['values'])]
             m['range'] = [float(finite.min()), float(finite.max())] if len(finite) else [0, 1]
         return list(writes)
 
-    def set_layer(self, name, values, **style):
+    def _check_counts(self, n, triangles, given):
+        """Everything that goes with a number that changes has to be given again."""
+        m = self.meta
+        changed = {False: n != m['count'], True: triangles != m['triangles']}  # per face or not
+        needed = [('face_' if m.get('per_face') else '') + key for key, has in (('values', m['values']), ('colors', m['channels']))
+                  if has and not m.get('texture') and changed[bool(m.get('per_face'))] and given[key] is None]
+        if m.get('texture') and changed[False] and given['uv'] is None:
+            needed.append('uv')
+        if needed:
+            raise ValueError(f'the mesh gets {n} vertices and {triangles} triangles instead of {m["count"]} and '
+                             f'{m["triangles"]}: give its {" and ".join(needed)} as well')
+        layers = [meta['name'] for meta, _ in self.layers.values() if changed[bool(meta['per_face'])]]
+        if layers:
+            raise ValueError(f'the values of mesh layers {layers} do not fit the new mesh: remove these layers '
+                             'first and add them again after it')
+
+    def set_layer(self, name, values=None, *, face_values=None, **style):
         """Add or replace a mesh layer (see ``mesh_layer``); returns its meta."""
+        if (values is None) == (face_values is None):
+            raise ValueError('give values, one per vertex, or face_values, one per triangle')
         if self.meta['kind'] != 'mesh':
             raise ValueError('layers are supported for meshes only')
         previous = self.layers.get(name, (None,))[0]
         if previous is None and len(self.layers) >= MAX_MESH_LAYERS:
             raise ValueError(f'a mesh has at most {MAX_MESH_LAYERS} layers')
-        meta, payload = mesh_layer(self.meta['count'], name, values, previous=previous, **style)
+        per_face = face_values is not None
+        meta, payload = mesh_layer(self.meta['triangles' if per_face else 'count'], name,
+                                   face_values if per_face else values, per_face=per_face, previous=previous, **style)
         self.layers[name] = (meta, payload)
         self.meta['layers'] = [m for m, _ in self.layers.values()]
         return meta
@@ -229,10 +295,10 @@ class Geometry:
 
     @classmethod
     def build(cls, object_id, name, vertices, *, faces=None, segments=None, values=None,
-              colors=None, color='orange', cmap='viridis', clim=None,
+              colors=None, face_values=None, face_colors=None, color='orange', cmap='viridis', clim=None,
               opacity=1, size=5, width=2, units='pixels', visible=True, attributes=None,
               labels=None, show_labels=False, wireframe=False, edges=False, edge_color='#222222',
-              uv=None, texture=None, interp='linear', edl=False):
+              flat_shading=False, uv=None, texture=None, interp='linear', edl=False):
         cmap = colormaps.register(cmap)  # arrays / Colormap objects get a name
         given = np.asarray(vertices)
         positions = given.astype('<f4')
@@ -253,16 +319,18 @@ class Geometry:
                 raise ValueError('segments must be (m, 2) valid vertex indices')
             payload.append(segments.astype('<u4', copy=False).tobytes())
         if faces is not None:
-            faces = np.asarray(faces)
-            if (faces.ndim != 2 or faces.shape[1] != 3 or not len(faces)
-                    or faces.dtype.kind not in 'iu' or faces.min() < 0
-                    or faces.max() >= min(n, 2**32)):
-                raise ValueError('faces must be (m, 3) valid vertex indices')
+            faces = _faces(faces, n)
             triangles = len(faces)
-            payload.append(faces.astype('<u4', copy=False).tobytes())
+            payload.append(faces.tobytes())
 
-        if sum(x is not None for x in (values, colors, texture)) > 1:
-            raise ValueError('specify one of values, colors and texture')
+        if sum(x is not None for x in (values, colors, face_values, face_colors, texture)) > 1:
+            raise ValueError('specify one of values, colors, face_values, face_colors and texture')
+        per_face = face_values is not None or face_colors is not None
+        if per_face and faces is None:
+            raise ValueError('face_values and face_colors are for meshes')
+        values = values if face_values is None else face_values
+        colors = colors if face_colors is None else face_colors
+        k, one = (triangles, 'triangle') if per_face else (n, 'vertex')
         rgba = to_rgba(color)
         opacity = float(opacity) * rgba[3]
         size, width = float(size), float(width)
@@ -272,16 +340,16 @@ class Geometry:
             raise ValueError("units must be 'pixels' (fixed on screen) or 'samples' (scale with the view)")
         if colors is not None:
             colors = np.asarray(colors, dtype=np.float32)
-            if (colors.shape not in ((n, 3), (n, 4)) or not np.isfinite(colors).all()
+            if (colors.shape not in ((k, 3), (k, 4)) or not np.isfinite(colors).all()
                     or colors.min() < 0 or colors.max() > 1):
-                raise ValueError('colors must be (n, 3) or (n, 4) in [0, 1]')
+                raise ValueError(f'colors must be ({k}, 3) or ({k}, 4) in [0, 1], one per {one}')
             payload.append(np.rint(colors * 255).astype(np.uint8).tobytes())
             payload.append(bytes((-colors.size) % 4))
         value_range = None
         if values is not None:
             values = np.asarray(values, dtype='<f4')
-            if values.shape != (n,):
-                raise ValueError('values must have shape (n,)')
+            if values.shape != (k,):
+                raise ValueError(f'values must have shape ({k},), one per {one}')
             finite = values[np.isfinite(values)]
             value_range = [float(finite.min()), float(finite.max())] if len(finite) else [0, 1]
             clim = list(map(float, clim)) if clim is not None else value_range
@@ -314,7 +382,7 @@ class Geometry:
         meta = dict(id=object_id, name=str(name), kind=kind, count=n,
                     triangles=triangles, channels=0 if colors is None else colors.shape[1],
                         values=values is not None or (texture_meta or {}).get('kind') == 'values',
-                        attributes=list(attrs),
+                        per_face=per_face, attributes=list(attrs),
                         range=value_range, cmap=cmap, clim=clim, color=list(rgba[:3]),
                     opacity=opacity, size=size, visible=bool(visible), layers=[],
                     nbytes=sum(map(len, payload)))
@@ -328,10 +396,10 @@ class Geometry:
             raise ValueError('eye-dome lighting (edl) is for points')
         if kind != 'mesh':
             meta.update(units=units)
-            if wireframe or edges:
-                raise ValueError('wireframe and edges are for meshes')
+            if wireframe or edges or flat_shading:
+                raise ValueError('wireframe, edges and flat_shading are for meshes')
         else:
-            meta.update(wireframe=bool(wireframe), edges=bool(edges),
+            meta.update(flat_shading=bool(flat_shading), wireframe=bool(wireframe), edges=bool(edges),
                         edge_color=list(to_rgba(edge_color)[:3]))
         if labels is not None:
             if kind == 'mesh':

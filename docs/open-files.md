@@ -22,14 +22,20 @@ The dimensions of a raw, `.npy` or `.zarr` file may be in another order than inl
 time: the order is shown next to the name, a click on it changes it. An overlay takes the order
 that fits the volume under it. Both are remembered per file in `~/.geovox/files.json`.
 
-SEG-Y needs `cigsegy` (`pip install cigsegy`), `.zarr` needs `zarr`, seisvol containers need
+SEG-Y needs `cigsegy` (`pip install "geovox[segy]"`), `.zarr` needs `zarr`, seisvol containers need
 `seisvol`. They are imported when such a file is opened; if one is missing the page says how to
 install it. SEG-Y files must be post-stack volumes with inline and crossline numbers in the
-headers.
+trace headers; missing traces are shown as 0. Where the numbers are is found automatically. If that fails, give the
+bytes in Python:
 
-There is no login: everyone who can reach the port can read volumes. On `127.0.0.1` that means
-all users of the machine, for any folder; with another `--host`, only the folder given
-(`geovox /data/survey --host 0.0.0.0`) can be read.
+```python
+from cigsegy import SegyNP
+
+v.add_volume(SegyNP("survey.sgy", keylocs=dict(iline=9, xline=21)), name="amplitude")
+```
+
+By default the page opens on this computer only. `geovox /data/survey --host 0.0.0.0` lets other computers open it,
+with the files of that folder.
 
 In seisvol containers a layer is a path (`survey.slmdb/rgt/v1`). Values are decoded, the axes are named
 inline, crossline and time, previews read the stored coarser levels, and a layer on a subvolume or a
@@ -58,6 +64,22 @@ Start geovox on the server and forward the port:
 ssh -L 8090:127.0.0.1:8090 user@server     # then open http://127.0.0.1:8090 locally
 ```
 
+The data stay on the server, and the page draws on your own graphics card. So a slow connection does not slow you down
+([video](gallery/ssh.md)):
+
+- **Turning, zooming and changing colors** need nothing from the server.
+- **Slices follow the mouse at once**, coarse at first, from a small copy of the volume that the page keeps. When you stop, the
+  samples at the resolution of your screen arrive and take its place.
+- **You do not wait for a transfer.** Move on, and what is no longer needed is not sent. Slices go before
+  large things such as volume rendering, which arrive piece by piece in between.
+- **Only what is on screen is sent**, compressed when the connection is slow.
+
+An example: a volume of 1182 × 1902 × 724 samples (6.5 GB) on a server, seen through ssh at 1 to 2.4 MB/s. The first picture
+was there after 1.1 s. While a slice was dragged, a frame took 5 ms; about 0.6 s after it stopped, it was sharp. Raw binary, SEG-Y and Zarr
+gave about the same. Keep **Full resolution while dragging** off on such a connection: then only a slice or two arrive on the way.
+
+Is the disk of the server slow as well? See [Large volumes on slow storage](how-it-works.md#large-volumes-on-slow-storage).
+
 ## Mouse and keyboard
 
 | Action | Input |
@@ -66,4 +88,4 @@ ssh -L 8090:127.0.0.1:8090 user@server     # then open http://127.0.0.1:8090 loc
 | Reset camera | Space |
 | Move a slice | Ctrl+left drag (or `d` for drag mode); ←/→ select axis, ↑/↓ ±1, PgUp/PgDn ±10 |
 | Stretch z / change field of view | `z` / `Z`, `f` / `F` |
-| Save image | `s` or Ctrl+S |
+| Save a PNG | `s` or Ctrl+S (a PDF: **Settings → Save**) |

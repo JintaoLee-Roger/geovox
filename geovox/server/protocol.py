@@ -6,22 +6,32 @@ Binary frame layout (server -> client)::
 
 header = {"type": "preview" | "slice" | "lut", ..., "parts": [
     {"layer": id, "offset": int, "nbytes": int, "dtype": str, "shape": [...],
-     "z": bool  # zlib-compressed (browser: DecompressionStream('deflate'))}]}
+     "z": bool,  # zlib-compressed (browser: DecompressionStream('deflate'))
+     "filter": "ds" | "d" | "dd"  # compressed as differences, see _delta_split and _differences}]}
 
 The sample encodings (dtype) are described in ``core.layer``.
 
-Slices are progressive: a coarse frame first (stage='coarse'), then the
-requested level in row strips (stage='full'). Strips stop as soon as a newer
-request for the same axis arrives, so a big slice never blocks the pipe.
+A slice that is read quickly is sent as a coarse frame (stage='coarse'), then as strips of rows of
+the requested level (stage='full', the last one 'final'). One that takes longer comes as it is read:
+a decimated copy if there is one (stage='lod', 'spacing' its step), then blocks (stage='part', at
+'row0', 'col0'; 'show' ends a batch; 'read': how far it is read by then, see ``core.reads.Blocks``).
+A new 'epoch' of a slice replaces what was sent of it before. 'uids' and 'q' name, per part, the
+layer and its quantization [qlo, qscale]. Frames stop as soon as a newer request for the same slice
+replaces it, so a big slice never blocks the pipe (see ``slices.SliceFeed``).
 
 Client -> server messages are JSON text:
-    {"type": "slice", "axis": 0|1|2, "index": int, "req": int,
+    {"type": "slice", "axis": 0|1|2, "slot": int, "index": int, "req": int,
      "factor": int,            # decimation wanted (1 = full res), or
      "max_px": int,            # samples needed along the longest in-plane axis
-     "f2": [layer ids]}        # u8 layers that need 'q2' precision
+     "f2": [layer ids],        # u8 layers that need 'q2' precision
+     "layers": [uids],         # the layers that are shown; others are not read
+     "live": bool, "moved": bool,  # being dragged; moved by the user
+     "held": int}              # 'epoch' of the parts that the page has of this place already
+    {"type": "slice_moved", "slot": int}  # it has left its place, or is hidden: stop reading
     {"type": "ack", "bytes": int}   # sent for every binary frame received (flow control)
     {"type": "ready" | "pick" | "change" | "message" | "scene_reply", ...}
-Server -> client JSON messages: ``init``, ``scene_command`` (a request the page answers with
+Server -> client JSON messages: ``init``, ``slice_failed`` (it could not be read), ``preview_ready``
+(of a large file, read while the page was open), ``scene_command`` (a request the page answers with
 ``scene_reply``) and dataset pushes (``scene_update``, ``layer_added``, ...), each with the
 dataset ``revision`` it commits; see ``live.Dataset``. These are internal: applications use
 ``Dataset`` / ``Page``, ``SceneClient`` or the embed API.
@@ -53,23 +63,56 @@ def _delta_split(codes):
     return d.view(np.uint8).reshape(-1, 2).T.tobytes()
 
 
-def frame(header: dict, arrays, *, compress=True, level=1, gain=0.8) -> bytes:
+def _huffman(b, _level):
+    z = zlib.compressobj(1, zlib.DEFLATED, 15, 9, zlib.Z_HUFFMAN_ONLY)
+    return z.compress(b) + z.flush()
+
+
+def _differences(codes):
+    """Bytes as differences to the row (trace) before, and those as differences along the rows too
+    (both mod 256): of seismic data they are small, so they take a fifth to a third less."""
+    rows = np.ascontiguousarray(codes).reshape(-1, codes.shape[-1])
+    across = np.empty_like(rows)
+    across[:1] = rows[:1]
+    np.subtract(rows[1:], rows[:-1], out=across[1:])
+    both = np.empty_like(rows)
+    both[:, :1] = across[:, :1]
+    np.subtract(across[:, 1:], across[:, :-1], out=both[:, 1:])
+    return across, both
+
+
+def _pack(arr, dtype, b, level, gain):
+    """(filter, compressed bytes) of an array, ``b`` its bytes; (None, None) when that is not worth it.
+    A few pieces tell how to compress and whether: noisy samples hardly get smaller."""
+    ways = [(None, b, zlib.compress)]
+    if dtype == 'u2':  # smooth codes: deltas are small, their high bytes mostly 0
+        ways = [('ds', _delta_split(arr), zlib.compress)]
+    elif dtype == 'u1' and arr.ndim > 1 and arr.shape[-1] > 1:
+        across, both = _differences(arr)
+        ways += [('d', across.tobytes(), _huffman), ('dd', both.tobytes(), _huffman)]
+    if len(b) >= 2 ** 16:
+        step = len(b) // 8
+
+        def tried(way):
+            some = b''.join(way[1][i * step:i * step + 2048] for i in range(8))
+            return len(way[2](some, 1)) / len(some)
+
+        best = min(ways, key=tried)
+        if tried(best) > gain + 0.05:
+            return None, None
+        ways = [best]
+    filt, c = min(((filt, press(data, level)) for filt, data, press in ways), key=lambda x: len(x[1]))
+    return (filt, c) if len(c) < gain * len(b) else (None, None)
+
+
+def frame(header: dict, arrays, *, compress=True, level=1, gain=0.9) -> bytes:
     """arrays: [(layer_id, array, dtype_tag)]; parts are zlib'd (``level``) when that makes them
     smaller than ``gain`` times their size."""
     parts, chunks, offset = [], [], 0
     for layer_id, arr, dtype in arrays:
         b = arr.tobytes()
-        z, filt = False, None
-        if compress and len(b) > 4096:
-            if dtype == 'u2':  # smooth codes: deltas are small, their high bytes mostly 0
-                c = zlib.compress(_delta_split(arr), level)
-                filt = 'ds'
-            else:
-                c = zlib.compress(b, level)
-            if len(c) < gain * len(b):
-                b, z = c, True
-            else:
-                filt = None
+        filt, c = _pack(arr, dtype, b, level, gain) if compress and len(b) > 4096 else (None, None)
+        z, b = c is not None, b if c is None else c
         part = dict(layer=layer_id, offset=offset, nbytes=len(b), dtype=dtype, shape=list(arr.shape), z=z)
         if filt:
             part['filter'] = filt

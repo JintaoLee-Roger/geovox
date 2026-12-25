@@ -40,7 +40,9 @@ v.show()
 - Several slices per axis can be placed with `pos`; each moves and hides independently.
 - Lines (`add_lines`) are one polyline `(n, 3)` or a list of them: well paths, rays,
   fibers. `values`, `colors` and `attributes` are per vertex (one array, or one per line);
-  a pick gives the nearest vertex.
+  a pick gives the nearest vertex. For very many short lines, such as the edges of a grid, give the vertices
+  once and pairs of vertex numbers: `add_lines(id, vertices, segments=edges)`, as the faces of a mesh. An edge
+  that two cells share is then sent and drawn once.
 - Line `width` and point `size` are screen pixels by default, the same at any distance.
   With `units="samples"` they are in samples of the first axis and grow when zooming in,
   e.g. a well drawn 3 traces wide to compare with a section up close.
@@ -51,56 +53,165 @@ v.show()
   names at the heads) or `add_points` (one per point). Hidden until `show_labels=True` or
   the "labels" switch in the page; a label that would overlap another is left out.
 - `dataset.update_arrays(id, positions=..., values=...)` replaces arrays of an existing
-  mesh, point set or line set in place (same vertex count): only those arrays are sent and
-  patched on the GPU, for simulations and deforming models updated every step.
+  mesh, point set or line set in place: only those arrays are sent, for simulations and
+  deforming models updated every step. A mesh can get new triangles in the same way (`faces=...`), see
+  [Results of other libraries](#results-of-other-libraries).
 - Meshes can carry a texture: `uv` per vertex and `texture` as a `(h, w)` value grid
   (colored with the mesh `cmap` / `clim`, picked by value) or an `(h, w, 3|4)` image, e.g. a
   section on an oblique plane or a map draped on a horizon. `edges=True` outlines the
   triangles over the faces; `wireframe=True` draws only the lines.
+- Meshes are lit smoothly, as rounded surfaces. `flat_shading=True` lights every triangle evenly, so that
+  cells, blocks and faults keep their sharp edges. It is also quicker for a mesh that changes all the time.
 - `update_scene(clip={...})` cuts the scene to a box of sample ranges and/or one plane
-  (slices too, unless `slices=False`); **Settings → Clip**. The box also limits what is read
+  (slices too, unless `slices=False`); **Settings → View**. The box also limits what is read
   (see the clip box below); the plane only what is drawn.
 - Translucent points, lines and meshes blend per pixel by default, so overlapping surfaces
   look right from any side.
 - `add_points(..., edl=True)` shades a point cloud by eye-dome lighting, to see its shape
   without normals.
-- Volume rendering: `update_scene(volume=dict(enabled=True, opacity=[0.6, 1], density=0.2))`
-  ray-marches the base layer (from the preview, up to 160 samples per axis) with its
-  colormap; opacity ramps over the clim range (`symmetric` for amplitudes, `invert` for low
-  values); it stops at slices and opaque objects and follows `clip`. **Settings → Volume
-  rendering**.
-- Meshes take up to 8 extra per-vertex layers (`add_mesh_layer`), drawn in order over the
+- Volume rendering: `Viewer(volume_rendering=True)`, with options
+  `volume_rendering=dict(opacity=[0.6, 1], density=0.2)`, live `update_scene(volume=...)`, CLI `--volume-rendering`:
+  ray-marches the base layer (or `layer`) with its colormap, from every sample of the volume or of the clip box; opacity ramps over the clim range (`symmetric` for amplitudes, `invert` for low
+  values); it stops at slices and opaque objects and follows `clip`. All these samples go to the graphics
+  card, one byte each: 200 million are read in seconds on the same computer, and over a slow connection the transfer is
+  what takes time. They are read once, in blocks that appear as they come, while everything else goes on. A file with
+  coarser levels (seisvol) shows one of them first. A card that is too slow for all samples takes longer steps
+  while you turn the scene, and all of them again when it rests and in saved pictures.
+  A volume that does not fit is an error; clip the scene to a part, or show a thinned volume. Its switch and values are in
+  **Settings → View** once it has been on.
+- Meshes take up to 8 extra layers of values, per vertex or per triangle (`add_mesh_layer`), drawn in order over the
   mesh colors, each with its own `cmap`, `clim`, `alpha` and visibility — e.g. a channel
   mask over horizon amplitude. Colors are looked up per pixel, so a 0/1 mask keeps a sharp
   edge; NaN values are not drawn. Restyling a layer does not re-send the mesh.
 - A large volume can open on a part of it: `Viewer(clip=dict(z=[0, 90]))` (sample indices
   kept, as `update_scene(clip=...)`). The clip box is also what is read: previews and slices
   cover only that part, at a finer preview step, and slices outside it are not read. Change
-  it any time (`update_scene(clip=...)` or **Settings → Clip**); turning the clip off reads
+  it any time (`update_scene(clip=...)` or **Settings → View**); turning the clip off reads
   the whole volume again. `None` on a side means no limit (`z=[90, None]`). The value range is
-  estimated from the first part; give `value_range=(lo, hi)` if other parts hold larger values. CLI: `--x-range START STOP` (and y, z). On a 3842 × 6429 × 1626
-  float32 seisvol volume a quarter box per axis opens in 0.6 s (the whole volume: 8 s), and moving a
-  time slice takes 1.4 s (whole volume: 52 s).
+  estimated from the first part; give `value_range=(lo, hi)` if other parts hold larger values. CLI: `--x-range START STOP` (and y, z).
+  A time slice of a 3842 × 6429 × 1626 float32 seisvol volume on a hard disk is complete after about
+  20 s the first time; in a box of a quarter per axis after about 1.4 s.
 - Meshes are lit in display space (`lighting=dict(ambient=0.3, diffuse=0.7, specular=0.15)`)
   with a camera-following or fixed light; meshes coplanar with slices are drawn on top.
 - A colorbar for one layer or value-colored mesh is shown on the right; choose it with
-  `Viewer(colorbar=...)` or in **Settings → Colorbar**. For a layer with `classes={value: name}` it
+  `Viewer(colorbar=...)` or in **Settings → Axes and colorbar**. For a layer with `classes={value: name}` it
   shows one named box per class instead of numbers, in the page and in figures (`colorbars=[...]`).
 - Axes (off by default): `Viewer(axes=True)` shows ticks and numbers on three outer edges
   of the volume box (they move to the visible edges as the view turns), the axis names, grid
-  lines on the back faces, the box frame and an orientation widget (bottom left; click an
-  axis to look along it). A position label on each slice (`badges`) and slice outlines in
+  lines on the back faces and an orientation widget (bottom left; click an axis to look along
+  it). The box frame (`frame`), a position label on each slice (`badges`) and slice outlines in
   the axis colors (`outlines`) are off until asked for. Every part can be turned on or
   off, e.g. `axes=dict(labels="index", badges=True, grid=False)`; `labels` picks
   data coordinates (`coordinates=` of the Viewer) or sample indices, `decimals` how many
   decimals coordinates have at least. Change them live with
-  `update_scene(axes={...})` or in **Settings → Axes**; `geovox data.npy --axes [index]`.
+  `update_scene(axes={...})` or in **Settings → Axes and colorbar**; `geovox data.npy --axes [index]`.
   Text is drawn at the screen's pixel density and again at the resolution of a capture.
 - The browser tab shows the dataset name (shortened; a comparison page joins the names with
   "vs"). `Viewer(title="Survey A")` sets it instead; `update_scene(title=...)` changes it live.
 
-- At most 5 volume layers per dataset, the base volume included. Put classes into one label volume
-  shown with `colormaps.discrete`; to hide a class, switch to a colormap where it is transparent.
+- `add_volume` and `add_mask` take arrays or paths: `.npy`, `.zarr`, SEG-Y, and seisvol layers such as
+  `survey.slmdb/rgt/v1`. With a path, `add_volume` also takes the coordinates the file holds, unless
+  `Viewer(coordinates=...)` gives them.
+- At most 5 volume layers per dataset, the base volume included: see
+  [More than five layers](#more-than-five-layers).
+
+## Your data: anything indexed like a NumPy array
+
+A volume or overlay is any object with
+
+- `shape`: three numbers, `(x, y, z)`;
+- `dtype`: a NumPy type;
+- `data[key]` with whole numbers and slices, such as `data[120, 0:500, 200:300]`, or `data[::8, ::8, ::8]` for the preview. It
+  returns the values as an array, as NumPy does.
+
+NumPy arrays, `np.memmap`, Zarr arrays and HDF5 datasets (`h5py`) have this already and are passed as they are:
+
+```python
+v.add_volume(zarr.open("survey.zarr")["amplitude"], name="amplitude")
+v.add_mask(h5py.File("result.h5")["fault"], name="fault", cmap="jet")
+```
+
+Everything else takes a few lines. Here a volume that is stored nowhere; the values are computed for the slice you
+look at:
+
+```python
+class Layers:
+    shape = (2000, 3000, 1500)
+    dtype = np.dtype("f4")
+    grid = np.broadcast_arrays(*np.ogrid[:2000, :3000, :1500])      # x, y, z of every sample; takes no memory
+
+    def __getitem__(self, key):
+        x, y, z = (g[key] for g in self.grid)
+        return np.sin(z / 9 + np.sin(x / 200) * 4 + np.cos(y / 300) * 5).astype("f4")
+
+v.add_volume(Layers(), name="layers")
+```
+
+In the same way you can wrap another file format, a remote store, a model that predicts one slice at a time, or two copies
+of a volume of which one is faster for time slices.
+
+geovox reads slice by slice, from background threads, and never asks for the whole volume at full resolution. How
+fast that is depends on the object. Two attributes are optional and help to choose good pieces: `chunks` (as in Zarr and
+HDF5) and `strides` (as in NumPy).
+
+For common files a path is enough ([Opening files](open-files.md)). These readers are a convenience on top of the same
+interface.
+
+### Coarser copies (levels of detail)
+
+Many large volumes are stored with coarser copies of themselves, for example a Zarr group with the samples in `"0"` and one
+value for 4 × 4 × 4 samples in `"2"`. With them the preview needs no pass through the whole volume, and a slice that takes
+long to read is [clear at once](gallery/levels.md), before its samples are there. seisvol files bring this along. For every
+other store you say where the copies are, because each one arranges them in its own way. This class is all it takes:
+
+```python
+import numpy as np
+import zarr
+
+class Levels:
+    """A volume that is stored at several spacings: {1: all samples, 4: one value for 4 x 4 x 4 samples, ...}"""
+
+    def __init__(self, arrays):
+        self.arrays, full = arrays, arrays[1]
+        self.shape, self.dtype, self.chunks = full.shape, full.dtype, full.chunks
+        self.lods = tuple(s for s in arrays if s > 1)               # the coarser spacings there are
+
+    def level(self, spacing):
+        """The coarsest one that is fine enough"""
+        return max(s for s in self.arrays if s <= spacing)
+
+    def __getitem__(self, key):
+        """The samples; a preview, such as data[::32, ::32, ::32], from a coarser copy"""
+        steps = [k.step or 1 for k in key if isinstance(k, slice)]
+        return self.read(key, min(steps) if len(steps) == 3 else 1)
+
+    def read(self, key, spacing):
+        """data[key], where a copy of this spacing is good enough. The key counts samples of the full volume"""
+        s = self.level(spacing)
+        if s == 1:
+            return self.arrays[1][key]
+        places = [np.arange(*k.indices(n)) if isinstance(k, slice) else k for k, n in zip(key, self.shape)]
+        return self.arrays[s].oindex[tuple(np.minimum(p // s, n - 1) for p, n in zip(places, self.arrays[s].shape))]
+
+    def probe(self):
+        """Some samples as they are, for the range of the values: those of a coarser copy are averaged"""
+        return self.arrays[1][self.shape[0] // 2]
+
+store = zarr.open_group("survey.zarr", mode="r")
+v.add_volume(Levels({1: store["0"], 4: store["2"]}), name="amplitude")
+```
+
+The arrays may come from anywhere: other files, HDF5 (without `oindex`: index one axis after the other), a remote store.
+What geovox looks for:
+
+| | | If it is missing |
+| --- | --- | --- |
+| `lods` | The spacings of the coarser copies, such as `(4, 8)` | No copy is used |
+| `read(key, spacing)` | `data[key]`, where a copy of this spacing is good enough. The key counts samples of the full volume, and the result has the shape of `data[key]` | With `lods`: an error when the volume is added |
+| `chunks_at(spacing)` | The chunks of that copy, to judge how long it takes to read: `(samples of the full volume that one covers, per axis; number of values in it)` | The copies count as stored in chunks of the same size as `chunks`, which is usual |
+| `probe()` | Some samples as they are | The range of the values comes from averaged ones and is too small |
+
+`origin`, `step` and `nodata` of a layer work with such data as well. `data[key]` for a slice has to return the samples themselves: they replace the copy, so what is shown in the end is the data.
 
 ## Colormaps
 
@@ -141,6 +252,30 @@ v.add_mask(rgt, name="rgt", origin=(2, 54, 355), step=(2, 2, 1),       # 1918 x 
 
 A rotated grid, or a spacing that is not a whole multiple, has to be resampled first.
 
+## More than five layers
+
+A dataset shows at most 5 volume layers, because each takes 3 of the 16 textures every browser offers.
+
+**Masks and classes** fit into one layer:
+
+```python
+labels = tools.merge_labels([(channel, 1),               # where channel > 0
+                             (fault_probability, 2, 0.5)])   # where the probability > 0.5
+v.add_mask(labels, name="labels", alpha=0.8,
+           cmap=cm.discrete([0, 1, 2], ["white", "gold", "red"]),
+           classes={1: "channel", 2: "fault"})
+```
+
+- Parts are arrays or paths. Nothing is copied: each slice is merged when it is read, so the parts may be
+  larger than memory.
+- Where parts overlap the later one is shown: put the most important last.
+- `(facies, None)` keeps the numbers of a volume that already has several classes.
+- The classes share one opacity. To hide one, switch to a colormap where it is transparent:
+  `cm.with_alpha(cmap, 1, hide=[2], clim=(0, 2))`, with the `clim` of the layer.
+
+**Continuous data** (probabilities, attributes) cannot be merged. Show it in a second linked view,
+`left.compare_with(right)`, or let one layer show them in turn with `dataset.refresh_layer`.
+
 ## Surfaces from volumes and interpretations
 
 The functions of `geovox.tools` return what `add_mesh` takes: `v.add_mesh("top", **tools.horizon(depth))`.
@@ -152,10 +287,59 @@ The functions of `geovox.tools` return what `add_mesh` takes: `v.add_mesh("top",
 | `section` | A vertical section along a polyline |
 | `tube` | A pipe along a path, e.g. a well log: `radius` (in samples) and `values` may be one per position |
 | `sample_volume` | The values of a volume at points, e.g. for `add_mesh_layer`. Integer data takes the nearest sample, floating-point data is interpolated in depth; for labels stored as floats pass `interp="nearest"` |
-| `on_grid` | Data of another spacing or extent, read as a volume of a given shape (see [below](#layers-of-another-spacing-or-extent)) |
+| `on_grid` | Data of another spacing or extent, read as a volume of a given shape (see [above](#layers-of-another-spacing-or-extent)) |
+| `merge_labels` | Several masks or label volumes as one label volume (see [above](#more-than-five-layers)) |
 
 `colormaps.blend` bakes several value sets on one surface into fixed colors; `add_mesh_layer` keeps the
 layers adjustable.
+
+## Results of other libraries
+
+geovox does not compute isosurfaces, smooth meshes or cut grids. Every library that does returns vertices and triangles,
+and these are what `add_mesh` takes, without a conversion (pictures: [Meshes and grids](gallery/meshes-and-grids.md)):
+
+```python
+v.add_mesh("body", vertices, faces, color="orange")                  # (n, 3) and (m, 3)
+v.add_mesh("top", vertices, faces, values=depth, cmap="viridis")     # one value per vertex, blended in between
+v.add_mesh("units", vertices, faces, face_values=unit, cmap="Set2")  # one value per triangle, constant over it
+```
+
+`colors` and `face_colors` take RGB(A) colors instead. Triangles share their vertices in all cases; there is no need to
+duplicate them for values that jump from one triangle to the next. NaN is not drawn. `add_mesh_layer` takes `values` or
+`face_values` as well. A click on the mesh gives the number of the triangle and its `face_values`. Polygons with more corners
+are split into triangles, which mesh libraries do in one call.
+
+**A new result replaces the old one in place**, also when it has other triangles. The style, the camera and everything
+else stay, and only the arrays you give are sent:
+
+```python
+vertices, faces, *_ = measure.marching_cubes(salt, 0.7)                         # another threshold
+await dataset.update_arrays("body", positions=vertices, faces=faces)
+await dataset.update_arrays("units", faces=faces[keep], face_values=unit[keep])  # some cells switched off
+await dataset.update_arrays("top", values=new_depth)                            # new values, same mesh
+```
+
+What goes with a changed number of vertices or triangles has to be given too; a missing array is named in the error.
+
+### Unstructured grids
+
+A grid of tetrahedra, hexahedra or other cells is seen from outside: what is drawn is the surface of the cells you want
+to see. A mesh library extracts it, or NumPy does. Here a grid of tetrahedra, cut open, with one porosity per cell:
+
+```python
+# points (n, 3); cells (m, 4): the corners of every tetrahedron; porosity (m,)
+inside = points[cells].mean(axis=1)[:, 1] > 4_200_000                       # the half that is kept
+cells, porosity = cells[inside], porosity[inside]
+
+sides = cells[:, [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]].reshape(-1, 3)
+_, first, count = np.unique(np.sort(sides, axis=1), axis=0, return_index=True, return_counts=True)
+outer = first[count == 1]                                                   # a side of one cell only is outside
+
+v.add_mesh("grid", points, sides[outer], face_values=porosity[outer // 4], cmap="turbo", edges=True)
+```
+
+A threshold is the same with another `inside`. For another cut, compute it again and send `faces` and `face_values` with
+`update_arrays`.
 
 ## Points and meshes without a volume
 
@@ -185,12 +369,20 @@ left.compare_with(right, grid=(1, 2), mode="grid", linked=True).show()
 geovox a.zarr:imp --mask a.zarr:fault --compare b.zarr:imp b.zarr:fault --compare c.zarr:imp c.zarr:fault
 ```
 
-**Grid** shows several datasets at once; **Single** enlarges one and steps through them with
-`[` / `]`. Cameras and slices are linked by default; unlink them in the page to adjust one
-view. Layer styles are per view. The datasets need the same shape and the same axis coordinates; the
-grid shows four per page unless `grid=(rows, columns)` says otherwise.
+**Grid** shows several datasets side by side ([video](gallery/side-by-side.md)). Cameras and slices are linked by default; unlink them in the
+page to adjust one view. Layer styles are per view. The datasets need the same shape and the same
+axis coordinates; the grid shows four per page unless `grid=(rows, columns)` says otherwise.
 
-**Swipe** puts two datasets in the same place, split by a divider: drag it (or focus it and use the
+**Single** enlarges one dataset and is made for *blink comparison* ([video](gallery/blink-comparison.md)): `[` and `]` (or **Previous** and
+**Next**) swap the data in the same place, with the same camera and the same slices. What is equal
+stands still, what differs blinks, so small changes show that are easy to miss side by side: a
+shifted event, a fault that ends elsewhere, a weak reflection that is gone. It goes through the
+datasets of one grid page, e.g. the versions of a processing flow or the results of several models,
+and each may have overlays, horizons and bodies of its own. Turn the scene or move a slice at any
+time and go on switching. Give all the same `clim`, or the colors blink too. Start with it by
+`mode="single"` or `--compare-mode single`.
+
+**Swipe** ([try it](gallery/swipe.md)) puts two datasets in the same place, split by a divider: drag it (or focus it and use the
 arrow keys) to compare a section before and after processing, e.g. what denoising removed and
 whether events stay continuous, or the results of two workflows or models. Choose the two
 in the toolbar; rotate, zoom and move slices as usual, both sides always follow. Start with it by

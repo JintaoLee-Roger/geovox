@@ -7,12 +7,14 @@
 * ``tube``           a pipe along a path, e.g. a well log: radius and color follow values
 * ``sample_volume``  values of a volume at any positions
 * ``on_grid``        data of another spacing or extent, read as a volume of a given shape
+* ``merge_labels``   several masks or label volumes as one label volume, merged slice by slice
 
 They take arrays and positions in sample indices and return arrays; numpy is enough unless noted.
 """
 
 from ..core.grid import on_grid
+from .labels import merge_labels
 from .sampling import sample_volume
 from .surfaces import horizon, isosurface, section, tube
 
-__all__ = ['horizon', 'isosurface', 'section', 'tube', 'sample_volume', 'on_grid']
+__all__ = ['horizon', 'isosurface', 'section', 'tube', 'sample_volume', 'on_grid', 'merge_labels']

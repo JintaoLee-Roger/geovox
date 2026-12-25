@@ -15,15 +15,15 @@ const f16 = (() => {
 
 const half = (arr, i) => (f16 ? f16[arr[i]] : new Float16Array(arr.buffer, arr.byteOffset, arr.length)[i]);
 
-// value of element i of a wire array; layer = {qlo, qscale} for u1 / u2 codes (0 = NaN)
-// and q2 (float16 code space)
-export function decodeValue(arr, i, layer, dtype) {
+// value of element i of a wire array; [qlo, qscale] for u1 / u2 codes (0 = NaN) and q2
+// (float16 code space)
+export function decodeValue(arr, i, [qlo, qscale], dtype) {
   if (dtype === 'c4') return Array.from(arr.subarray(i * 4, i * 4 + 4));  // [r, g, b, a]
   if (dtype === 'u1' || dtype === 'u2') {
     const c = arr[i];
-    return c === 0 ? NaN : layer.qlo + (c - 1) * layer.qscale;
+    return c === 0 ? NaN : qlo + (c - 1) * qscale;
   }
-  if (dtype === 'q2') return layer.qlo + half(arr, i) * layer.qscale;
+  if (dtype === 'q2') return qlo + half(arr, i) * qscale;
   if (dtype === 'f2') return half(arr, i);
   return arr[i];
 }
@@ -42,6 +42,15 @@ const wireArrays = {
   i8: BigInt64Array,
   u8: BigUint64Array,
 };
+
+// Bytes sent as differences to the row before (server/protocol.py `_differences`), `both`: those
+// as differences along the row.
+function undoDifferences(b, width, both) {
+  if (both) {
+    for (let i = 0; i < b.length; i += width) for (let k = i + 1, end = i + width; k < end; k++) b[k] += b[k - 1];
+  }
+  for (let i = width; i < b.length; i++) b[i] += b[i - width];
+}
 
 // u2 codes sent as differences along the last axis, low bytes then high bytes
 function undoDeltaSplit(bytes, shape) {
@@ -67,9 +76,55 @@ export async function parseFrame(buf) {
     const ArrayType = wireArrays[p.dtype];
     p.array = ArrayType ? new ArrayType(bytes.buffer, bytes.byteOffset, bytes.byteLength / ArrayType.BYTES_PER_ELEMENT) : bytes;
     if (p.filter === 'ds') p.array = undoDeltaSplit(bytes, p.shape);
+    else if (p.filter) undoDifferences(bytes, p.shape[p.shape.length - 1], p.filter === 'dd');
   }
   header.bytes = buf.byteLength;
   return header;
+}
+
+// Large things are read in pieces: large ones where they come quickly (the same computer), small ones
+// on a slow link, and after the first piece slices that are being read go first, though a piece waits for
+// them only briefly.
+export const pieces = {
+  range: [2 ** 17, 2 ** 24],
+  bytes: 2 ** 18,
+  busy: () => false,  // whether slices are being read (set by the page)
+  async turn() {
+    for (let i = 0; i < 15 && this.busy(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  },
+  took(ms, asked, whole) {
+    if (ms > 200) this.bytes = Math.max(this.range[0], asked / 4);
+    else if (ms < 50 && whole) this.bytes = Math.min(this.range[1], Math.max(this.bytes, asked * 2));
+  },
+};
+
+// All bytes of `url` (/volume, /preview). size: of the pieces; null: as quick as the connection is.
+// The response instead when that is an error.
+export async function fetchPieces(url, { signal, size = null } = {}) {
+  for (let again = 0; ; again++) {
+    let out = null, offset = 0, body = null;
+    for (;;) {
+      const asked = size ?? pieces.bytes, at = new URL(url);
+      at.searchParams.set('bytes', asked);
+      if (offset) at.searchParams.set('from', offset);
+      if (body && size === null) at.searchParams.set('body', body);
+      if (offset) await pieces.turn();
+      const since = performance.now(), response = await fetch(at, { signal });
+      if (response.status === 410 && again < 3) break;  // the server has dropped it
+      if (!response.ok) return response;
+      const part = new Uint8Array(await response.arrayBuffer());
+      if (size === null) pieces.took(performance.now() - since, asked, part.length === asked);
+      const total = +response.headers.get('Geovox-Size');
+      if (!total || (part.length === total && !offset)) return part;
+      if (body && body !== response.headers.get('Geovox-Body')) break;  // changed meanwhile
+      if (!part.length) throw new Error('Incomplete data');
+      body = response.headers.get('Geovox-Body');
+      out ??= new Uint8Array(total);
+      out.set(part, offset);
+      offset += part.length;
+      if (offset >= total) return out;
+    }
+  }
 }
 
 // One page's connection. When it drops, it reconnects by itself (backoff up to 10 s);
@@ -79,7 +134,6 @@ export class Connection {
     this.handlers = handlers;
     this.req = 0;
     this.sentAt = new Map();
-    this.latest = new Map();
     this.retry = 0;
     // The module and /ws share a mount, such as /viewer/protocol.js and /viewer/ws.
     const endpoint = new URL('./ws', import.meta.url);
@@ -94,7 +148,6 @@ export class Connection {
 
   _open() {
     this.chain = Promise.resolve(); // keep frame order while decoding asynchronously
-    this.latest.clear();
     this.sentAt.clear();
     const ws = this.ws = new WebSocket(this.endpoint);
     ws.binaryType = 'arraybuffer';
@@ -119,12 +172,11 @@ export class Connection {
     }
     const f = await parseFrame(ev.data);
     if (f.type === 'slice') {
-      if (f.req !== this.latest.get(f.slot ?? f.axis)) return;
       const sent = this.sentAt.get(f.req);
       f.rtt_ms = sent ? performance.now() - sent.t : NaN;
       if (sent) sent.bytes += f.bytes;
       f.total_bytes = sent?.bytes ?? f.bytes;
-      if (f.final) this.sentAt.delete(f.req);
+      if (f.final) for (const [req, { slot }] of this.sentAt) if (req <= f.req && slot === (f.slot ?? f.axis)) this.sentAt.delete(req);
     }
     this.handlers[f.type]?.(f);
   }
@@ -133,13 +185,11 @@ export class Connection {
     if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(obj));
   }
 
-  // opts: {factor, f2: [layer ids]}
+  // opts: {factor, f2: [layer ids], window, layers: [uids], live, moved, held}, see viewer.request
   requestSlice(axis, index, opts = {}) {
     const req = ++this.req;
     const slot = opts.slot ?? axis;
-    this.sentAt.delete(this.latest.get(slot));
-    this.latest.set(slot, req);
-    this.sentAt.set(req, { t: performance.now(), bytes: 0 });
+    this.sentAt.set(req, { slot, t: performance.now(), bytes: 0 });
     this.send({ type: 'slice', axis, index, req, ...opts });
     return req;
   }

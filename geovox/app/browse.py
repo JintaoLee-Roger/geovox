@@ -115,39 +115,32 @@ class _Job:
 
 
 class _Reader:
-    """A volume read block by block, so that its ``job`` can report and stop. Once loaded
-    (``job`` None) reads go straight to the data."""
+    """A volume whose loading ``job`` hears how much has been read, and can stop it. Once loaded
+    (``job`` None) it is just the data."""
+
+    wraps = True
 
     def __init__(self, data, job):
         self.data, self.job = data, job
         self.shape, self.dtype = tuple(data.shape), np.dtype(data.dtype)
         self.kind, self.grid = getattr(data, 'kind', None), getattr(data, 'grid', None)
-        strides = getattr(data, 'strides', None)
-        # along the axis that is slowest in the file
-        self._axis = int(np.argmax(np.abs(strides))) if strides else 0
-        chunks = getattr(data, 'chunks', None)
-        self._block = int(chunks[self._axis]) if chunks else 1
+        self.lods, self.stats = getattr(data, 'lods', ()), getattr(data, 'stats', None)
 
     def probe(self):
         if self.job is not None:
             self.job.stage('Estimating the value range…')
         return self.data.probe() if hasattr(self.data, 'probe') else None
 
+    def progress(self, share):
+        """Called between two blocks of the preview (``Layer.prepare``)."""
+        if self.job is not None:
+            self.job.step(share)
+
     def __getitem__(self, key):
-        key = key if isinstance(key, tuple) else (key,)
-        key += (slice(None),) * (len(self.shape) - len(key))
-        if self.job is None or not all(isinstance(item, slice) for item in key):
-            return self.data[key]
-        start, stop, stride = key[self._axis].indices(self.shape[self._axis])
-        parts = []
-        self.job.step(0.0)
-        while start < stop:
-            end = min(stop, (start // self._block + 1) * self._block)
-            part = key[:self._axis] + (slice(start, end, stride),) + key[self._axis + 1:]
-            parts.append(np.array(self.data[part]))  # a copy: a memory map is read here, not later
-            start += len(range(start, end, stride)) * stride
-            self.job.step(min(1.0, start / stop))
-        return np.concatenate(parts, axis=self._axis)
+        return self.data[key]
+
+    def read(self, key, spacing):
+        return self.data.read(key, spacing)
 
 
 class _FileServer(Server):
@@ -356,6 +349,7 @@ class App(Viewer):
         job.step(None)  # cancelled at the last moment: keep what is shown
         self.current, self.pane = view, f'view-{next(self._numbers)}'
         self._path, self._how, self._overlays = full, how, {}
+        self._server.finish_previews(view)
 
     async def _overlay(self, full, given, job):
         """Show a volume over the current one; chosen again, it is removed, or read again as

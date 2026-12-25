@@ -27,6 +27,7 @@ let pair = [0, initial_index || 1];  // swipe: the data sets left and right of t
 let split = 50;                      // the divider, percent of the width
 let page = Math.floor(index / pageSize);
 link.checked = linked;
+$('credit').hidden = params.get('credit') === '0' || datasets.some(({ credit }) => credit === false);
 root.style.setProperty('--columns', String(grid[1]));
 const views = datasets.map(({ pane, name, controls }) => ({ pane, name,
   controls: controls && params.get('controls') !== '0',  // false: no Settings

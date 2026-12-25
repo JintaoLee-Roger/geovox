@@ -1,5 +1,11 @@
 ```{include} ../README.md
-:end-before: "## Installation"
+:end-before: "<!-- getting-started -->"
+```
+
+```{toctree}
+:hidden:
+
+gallery/index
 ```
 
 ```{toctree}
@@ -7,6 +13,7 @@
 :maxdepth: 2
 :hidden:
 
+Is it for you? <use-cases>
 getting-started
 open-files
 ```
@@ -36,7 +43,9 @@ Guide for agents <guide>
 :maxdepth: 2
 :hidden:
 
+Questions and answers <faq>
 Feature overview <features>
 how-it-works
+How fast is it? <performance>
 about
 ```

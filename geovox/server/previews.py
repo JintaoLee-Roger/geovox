@@ -24,6 +24,8 @@ class Previews:
             box = region.snap(box, stride, v.shape)
             if box == list(layer._pbox) and stride == v._stride:
                 box = None  # the base preview
+        if box is None and not layer.has_preview:
+            raise LookupError('the preview is still being read')
         if box is None:
             stride, origin = v._stride * factor, [lo for lo, _ in layer._pbox]
         else:
@@ -35,9 +37,9 @@ class Previews:
         generation = layer.generation
 
         def encode():
-            arr, dtype = layer.preview(factor) if box is None else layer.region_preview(box, stride)
+            arr, dtype, scale = layer.preview(factor) if box is None else layer.region_preview(box, stride)
             # no layer id or generation inside: equal data gives an equal body (and ETag)
-            return frame(dict(type='preview', stride=stride, origin=origin), [(0, arr, dtype)],
+            return frame(dict(type='preview', stride=stride, origin=origin, q=scale), [(0, arr, dtype)],
                           compress=v.compression == 'auto')
 
         body = await asyncio.to_thread(encode)

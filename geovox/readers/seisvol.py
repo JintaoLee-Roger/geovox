@@ -49,7 +49,7 @@ def open_layer(root, name=None):
         if name is not None:
             opened.close()
             raise ValueError(f'{root.name} has no layers; it is one volume')
-        return SeisvolLayer(opened, root.name)
+        return SeisvolLayer(opened, root.name, file=root)
     name = name or opened.default_layer
     if name not in opened:
         raise ValueError(f'{root.name} has no layer {name!r}; layers are {", ".join(opened.layer_names)}')
@@ -59,7 +59,7 @@ def open_layer(root, name=None):
     if reference.get('layer') in opened.layer_names and reference['layer'] != name:
         with opened[reference['layer']] as other:
             base = dict(shape=other.shape, attrs=dict(other.attrs))
-    return SeisvolLayer(volume, name if len(opened.layer_names) > 1 else root.name, base)
+    return SeisvolLayer(volume, name if len(opened.layer_names) > 1 else root.name, base, root)
 
 
 class SeisvolLayer:
@@ -69,8 +69,9 @@ class SeisvolLayer:
     the layer on the grid of the layer its ``reference`` names, see ``core.grid``.
     """
 
-    def __init__(self, volume, title, reference=None):
+    def __init__(self, volume, title, reference=None, file=None):
         self.volume, self.title, self.reference = volume, title, reference
+        self.file = None if file is None else str(file)
         self.shape = tuple(volume.shape)
         self.dtype = np.dtype(volume.dtype)
         self.kind = volume.attrs.get('kind')  # 'seismic', 'rgt', ...
@@ -106,8 +107,34 @@ class SeisvolLayer:
 
     @property
     def chunks(self):
-        """Blocks to read at once: a chunk of the coarsest level, in full-resolution samples."""
-        return tuple(c * max(1, *self._levels) for c in self.volume.chunks)
+        return tuple(self.volume.chunks)
+
+    def chunks_at(self, stride):
+        """The blocks stored of the level that a read of this spacing takes: ``(what one covers in
+        full-resolution samples, the samples in it)``."""
+        level = self._level(stride)
+        if not level:
+            return self.chunks, int(np.prod(self.chunks))
+        chunks = self.volume.level_array(level).chunks
+        return (tuple(c * (level if m != n else 1) for c, n, m in zip(chunks, self.volume.shape, self._levels[level])),
+                int(np.prod(chunks)))
+
+    def _level(self, stride):
+        return max((f for f in self._levels if f <= stride), default=0)
+
+    @property
+    def lods(self):
+        """The spacings of the decimated copies."""
+        return tuple(f for f in self._levels if f)
+
+    @property
+    def stats(self):
+        """The range and the 1st and 99th percentile of the values, where the file says them."""
+        found = [self.volume.attrs.get(f'data_{name}') for name in ('min', 'max', 'p01', 'p99')]
+        if any(v is None or not np.isfinite(v) for v in found[:2]):
+            return None
+        return dict(range=(float(found[0]), float(found[1])),
+                    usual=None if None in found[2:] else (float(found[2]), float(found[3])))
 
     def probe(self):
         """Some full-resolution values: the LOD of previews is averaged, its range is too small."""
@@ -121,9 +148,12 @@ class SeisvolLayer:
     def __getitem__(self, key):
         return OnGrid(self, self.shape)[key]
 
+    def read(self, key, spacing):
+        return OnGrid(self, self.shape).read(key, spacing)
+
     def read_at(self, at, stride):
         """The values at three index arrays, from the coarsest level not coarser than ``stride``."""
-        level = max((f for f in self._levels if f <= stride), default=0)
+        level = self._level(stride)
         region, pick = [], []
         for a, n, m in zip(at, self.volume.shape, self._levels[level]):
             factor = level if level and m != n else 1  # axes the LOD keeps are read as they are

@@ -21,7 +21,7 @@ from matplotlib.colors import to_hex
 
 from . import colormaps
 from .core import fields, region
-from .core.grid import OnGrid
+from .core.grid import OnGrid, check_lods
 from .core.geometry import Geometry, polylines
 from .core.layer import MAX_VOLUME_LAYERS, Layer, RGBVolume, class_names
 from .core.urls import normalize_base_path
@@ -52,18 +52,26 @@ class Viewer:
     for showing a scene to others: they can still turn, zoom and move slices. It is a matter of
     the page, not access control.
 
+    ``credit=False`` removes the small "Powered by geovox" link from the corner of the page and of
+    exported files. Images never have it.
+
     ``colorbar``: the volume layer (name) or value-colored object (id) whose colorbar is
     shown; ``'auto'`` = the base volume (none when it is RGB(A)), None = no colorbar.
 
     ``axes``: True shows the axes (ticks on the outer box edges, axis names, grid lines
-    on the back faces, box frame, orientation widget); a dict shows them with options and
-    can add a position badge on each slice and slice outlines, e.g.
+    on the back faces, orientation widget); a dict shows them with options and can add a
+    box frame, a position badge on each slice and slice outlines, e.g.
     ``axes=dict(labels='index', badges=True, grid=False)``; see ``update_scene(axes=...)``
     and ``fields.AXES``. Default: hidden.
 
     ``clip``: the first clip, e.g. ``clip=dict(z=[0, 90])`` (sample indices kept; fields as
     ``update_scene(clip=...)``). Its box is also the region that is read: previews and slices
     cover only that part until the clip changes, so a large volume opens fast on a part of it.
+
+    ``volume_rendering``: True also shows the volume as a translucent cloud; a dict does so with
+    options, e.g. ``volume_rendering=dict(opacity=[0.6, 1], density=0.2)`` (fields as
+    ``update_scene(volume=...)``). It needs every sample of the volume, or of the clip box, on the
+    graphics card: an error when they do not fit. Settings has its switch and values once it has been on.
 
     Set ``base_path='/viewer'`` to mount the viewer beside a host app on the
     same origin. Forward requests under that prefix with the original path
@@ -82,9 +90,9 @@ class Viewer:
                  mesh_lighting=True, mesh_dynamic_light=True, *, camera=None,
                  slice_visible=(True, True, True), intersection_lines=True,
                  line_color='#ffffff', line_width=1.5, selected_axis=2,
-                 drag_mode=False, full_res_drag=False, lighting=None, antialias=True, panel_open=False, controls=True,
+                 drag_mode=False, full_res_drag=False, lighting=None, antialias=True, panel_open=False, controls=True, credit=True,
                  show_probe=False, show_pick=True, compression='auto', embed_origins=(), colorbar='auto', base_path='',
-                 title=None, remember_view=True, host_dir=None, axes=False, clip=None):
+                 title=None, remember_view=True, host_dir=None, axes=False, clip=None, volume_rendering=False):
         self.host, self.port = host, port
         self._host_dir = None
         if host_dir is not None:
@@ -122,11 +130,11 @@ class Viewer:
                          line_width=line_width, drag_mode=bool(drag_mode), full_res_drag=bool(full_res_drag),
                          selected_axis=selected_axis,
                          lighting=self._lighting(lighting), antialias=bool(antialias),
-                         panel_open=bool(panel_open), controls=bool(controls), show_probe=bool(show_probe),
+                         panel_open=bool(panel_open), controls=bool(controls), credit=bool(credit), show_probe=bool(show_probe),
                          show_pick=bool(show_pick),
                          mesh_lighting=bool(mesh_lighting),
                          mesh_dynamic_light=bool(mesh_dynamic_light), remember_view=bool(remember_view),
-                         axes=self._axes(axes), clip=self._clip(clip))
+                         axes=self._axes(axes), clip=self._clip(clip), volume=self._volume_rendering(volume_rendering))
         self.coordinates = self._coordinates(coordinates)
         self._has_units = coordinates is not None
         self._origin = None       # without a volume: position of the scene's index 0, set by show()
@@ -347,9 +355,18 @@ class Viewer:
         return dict(options, enabled=given.pop('enabled', True), **given)
 
     @staticmethod
+    def _volume_rendering(options):
+        if isinstance(options, bool):
+            return dict(enabled=True) if options else {}
+        if not isinstance(options, Mapping):
+            raise ValueError('volume_rendering must be True, False or a dict of options, e.g. dict(opacity=[0.6, 1])')
+        given = fields.check_object('volume_rendering', fields.VOLUME, dict(options))
+        return dict(given, enabled=given.get('enabled', True))
+
+    @staticmethod
     def _axes(axes):
         options = dict(visible=False, labels='coordinate', ticks=True, titles=True, badges=False,
-                       outlines=False, frame=True, grid=True, gizmo=True, font_size=12.0, decimals=0)
+                       outlines=False, frame=False, grid=True, gizmo=True, font_size=12.0, decimals=0)
         if isinstance(axes, bool):
             return dict(options, visible=axes)
         if not isinstance(axes, Mapping):
@@ -410,11 +427,15 @@ class Viewer:
                  dynamic_light=None, **style):
         """Register an indexed mesh in sample coordinates before starting the viewer.
 
-        Colors: ``color``, per-vertex ``values`` (cmap / clim) or ``colors``, or a texture:
+        Colors: ``color``; ``values`` (cmap / clim) or ``colors``, one per vertex and blended between
+        them; ``face_values`` or ``face_colors``, one per triangle and constant over it (cell data,
+        rock units; no vertices to duplicate, NaN not drawn); or a texture:
         ``uv`` (n, 2) per vertex with ``texture`` a 2D array of values (cmap / clim; NaN not
         drawn) or an RGB(A) image, ``interp`` 'nearest' (cells stay sharp) or 'linear'. A
         textured quad is the light way to show an oblique or along-well section.
         ``edges=True`` draws the triangle edges over the faces, ``wireframe=True`` only them.
+        ``flat_shading=True`` lights every triangle evenly, so that cells and edges look sharp;
+        otherwise the light is smooth across the triangles, as on a rounded surface.
         """
         self._add_geometry(object_id, name, vertices, faces=faces, **style)
         self.geometry[object_id].meta.update(
@@ -424,8 +445,10 @@ class Viewer:
         )
         return self
 
-    def add_mesh_layer(self, object_id, name, values, *, cmap=None, clim=None, alpha=None, visible=None):
-        """Color a registered mesh by more per-vertex values, drawn over its own colors.
+    def add_mesh_layer(self, object_id, name, values=None, *, face_values=None, cmap=None, clim=None, alpha=None,
+                       visible=None):
+        """Color a registered mesh by more values, one per vertex (or ``face_values``, one per
+        triangle), drawn over its own colors.
 
         E.g. a horizon colored by amplitude, with a channel mask on top::
 
@@ -440,12 +463,16 @@ class Viewer:
         asset = self.geometry.get(object_id)
         if asset is None:
             raise ValueError(f'unknown mesh {object_id!r}; add_mesh first')
-        asset.set_layer(name, values, cmap=cmap, clim=clim, alpha=alpha, visible=visible)
+        asset.set_layer(name, values, face_values=face_values, cmap=cmap, clim=clim, alpha=alpha, visible=visible)
         return self
 
-    def add_lines(self, object_id, lines, *, name=None, values=None, colors=None, attributes=None,
-                  **style):
+    def add_lines(self, object_id, lines, *, segments=None, name=None, values=None, colors=None,
+                  attributes=None, **style):
         """Register lines: one polyline ``(n, 3)`` or a list of them (well paths, rays, fibers).
+
+        ``segments``: (m, 2) vertex indices, one pair per piece of line, with ``lines`` the (n, 3)
+        vertices, as the faces of ``add_mesh``. For many short lines such as the edges of a grid:
+        vertices are shared, and an edge between two cells is there once.
 
         ``values`` / ``colors`` / ``attributes`` are per vertex: one array for all vertices in
         order, or a list with one array per line. Style: ``color``, ``width``, ``units``,
@@ -456,7 +483,7 @@ class Viewer:
         a switch in the page). A pick gives ``point``, the index of the
         nearest vertex among all vertices in order, with its ``value`` and ``attributes``.
         """
-        vertices, segments, per_vertex = polylines(lines, values=values, colors=colors,
+        vertices, segments, per_vertex = polylines(lines, segments, values=values, colors=colors,
                                                    attributes=attributes)
         return self._add_geometry(object_id, name, vertices, segments=segments, **per_vertex, **style)
 
@@ -515,7 +542,9 @@ class Viewer:
     def add_volume(self, data, name=None, cmap='gray', clim=None, alpha=1.0,
                    excpt=None, encoding='auto', pos=None, interp='linear', visible=True, *,
                    value_range=None, nodata=None, classes=None):
-        """Base volume.
+        """Base volume: an array, or the path of a .npy file (memory-mapped), a .zarr array, a
+        SEG-Y file or a seisvol layer (``survey.slmdb/rgt/v1``). A path also gives the coordinates
+        its file holds, unless ``Viewer(coordinates=...)`` did.
 
         ``cmap``: a name, a matplotlib Colormap, a color array/list (see
         ``geovox.colormaps``), or ``{'x': ..., 'y': ..., 'z': ...}`` per slice axis.
@@ -539,6 +568,11 @@ class Viewer:
             raise ValueError('base volume already added; use add_mask for overlays')
         if self._origin is not None:
             raise ValueError('shown without a volume already; add the volume before show()')
+        coordinates = None
+        if isinstance(data, (str, os.PathLike)):
+            data = open_path(data)
+            coordinates = None if self._has_units else getattr(data, 'coordinates', None)
+        check_lods(data)
         data, encoding = self._rgb(data, encoding)
         if len(data.shape) != 3:
             raise ValueError(f'expect 3D data or a 4D RGB(A) volume, got shape {data.shape}')
@@ -559,6 +593,8 @@ class Viewer:
                       classes=classes)
         self._check_layer(layer)
         self._commit_layer(layer)
+        if coordinates is not None:
+            self.coordinates, self._has_units = self._coordinates(coordinates), True
         for asset in self.geometry.values():
             asset.exact = None
         return self
@@ -593,7 +629,7 @@ class Viewer:
     def add_mask(self, data, name=None, cmap='jet', clim=None, alpha=0.5,
                  excpt='auto', encoding='auto', interp='nearest', visible=True, value_range=None, *,
                  origin=None, step=None, nodata=None, classes=None):
-        """Overlay layer. ``interp='nearest'`` by default: linear interpolation of label-like masks
+        """Overlay layer: an array or a path, as in ``add_volume``. ``interp='nearest'`` by default: linear interpolation of label-like masks
         would create fake in-between values (and colors) at label boundaries.
 
         ``excpt='min'``: values up to the lower ``clim`` (the background, e.g. 0) are not drawn;
@@ -657,6 +693,7 @@ class Viewer:
         placed = origin is not None or step is not None
         if not placed and hasattr(data, 'on_grid'):  # a seisvol layer may cover a part of its reference layer
             data = data.on_grid(self.shape)
+        check_lods(data)
         data, encoding = self._rgb(data, encoding)
         if not placed and tuple(data.shape) != self.shape:
             raise ValueError(f'layer shape {tuple(data.shape)} != volume shape {self.shape}; data of another '
@@ -688,8 +725,11 @@ class Viewer:
 
     def _check_slot(self, name):
         if len(self.layers) >= MAX_VOLUME_LAYERS:
-            raise ValueError(f'at most {MAX_VOLUME_LAYERS} volume layers: each takes 3 of the 16 '
-                             'texture units a browser guarantees; remove one first')
+            raise ValueError(
+                f'at most {MAX_VOLUME_LAYERS} volume layers, the base volume included (each takes 3 of the 16 '
+                'texture units a browser guarantees). Put masks and classes into one layer: '
+                'geovox.tools.merge_labels([(channel, 1), (fault, 2)]). Show continuous data in a second, linked '
+                'view (compare_with), or remove a layer first')
         if not isinstance(name, str) or not name:
             raise ValueError('a layer name must be a non-empty string')
         if any(l.name == name for l in self.layers):
@@ -760,6 +800,8 @@ class Viewer:
         Another Viewer of this process serving the same port is stopped first: running a
         notebook cell again keeps its port."""
         self._check_show()
+        if self.layers and self.view['volume'].get('enabled'):
+            region.check_rendering(region.region_box(self.view['clip'], self.shape))
         self._server.start(block)
         return self
 
@@ -781,43 +823,60 @@ class Viewer:
         host = '127.0.0.1' if self.host in ('', '0.0.0.0', '::') else self.host
         return f'http://{host}:{self.port}'
 
-    def save_png(self, path, *, scene=None, width=1280, height=900, transparent=False, trim=False,
+    def save_png(self, path, *, scene=None, width=1280, height=900, pixels=None, transparent=False, trim=False,
                  padding=12, colorbars=None, colorbar_position='right', executable_path=None):
         """Save an image of this dataset's scene, exactly ``width`` x ``height`` pixels (at most
         4096), rendered with the local Chrome/Edge without opening a window.
 
         ``scene``: a patch as for ``update_scene``, for this image only (camera, slices, clim,
-        ...). ``transparent``: no background; ``trim``: cut the empty margins, keeping ``padding``
-        pixels. ``colorbars``: names of layers or value-colored objects, drawn beside the image.
+        ...). ``pixels`` (256-8000): the longer side of the image instead, for print; ``width`` x
+        ``height`` is then the size of the page it is drawn from, so text keeps its proportion, and
+        the slices are read as finely as the image needs. ``transparent``: no background;
+        ``trim``: cut the empty margins, keeping ``padding`` pixels; the orientation widget is left
+        out. ``colorbars``: names of layers or value-colored objects, drawn beside the image.
         Works before ``show()`` and while serving; open pages are not changed. In a callback
         of the server use ``SceneClient.render_scene``. Returns the path.
         """
-        from .client import SceneClient
+        return self._save_image(path, executable_path, scene=scene, width=width, height=height, format='png',
+                                max_size=max(width, height), pixels=pixels, transparent=transparent, trim=trim,
+                                padding=padding, colorbars=colorbars, colorbar_position=colorbar_position)
 
+    def save_pdf(self, path, *, scene=None, width=1280, height=900, pixels=2560, transparent=True, trim=True,
+                 padding=12, colorbar=True, executable_path=None):
+        """Save this dataset's scene as a PDF for a paper: the 3D scene is an image ``pixels``
+        (256-8000) long on its longer side; axes, text, grid and colorbar are lines and text,
+        sharp at any size and editable. The same file as Save PDF in the page.
+
+        ``width`` x ``height``: size of the page it is drawn from; a smaller one gives larger text
+        for the same picture. ``colorbar``: with the colorbar the page shows. ``transparent``: no
+        background, and dark text. The other options, and what it needs, as for ``save_png``.
+        """
+        return self._save_image(path, executable_path, scene=scene, width=width, height=height, format='pdf',
+                                pixels=pixels, transparent=transparent, dark_text=transparent, trim=trim,
+                                padding=padding, colorbar=colorbar)
+
+    def _save_image(self, path, executable_path, **options):
         self._check_show()
         if self._server.listening.is_set():
-            return self._save_png(SceneClient, path, scene, width, height, transparent, trim, padding,
-                                  colorbars, colorbar_position, executable_path)
+            return self._render_image(path, executable_path, options)
         kept = self.host, self.port, self._server
         self.host, self.port, self._server = '127.0.0.1', 0, self._server_class(self, self._server.control.token)
         self._server.quiet = True
         try:
             self._server.start(block=False)
-            return self._save_png(SceneClient, path, scene, width, height, transparent, trim, padding,
-                                  colorbars, colorbar_position, executable_path)
+            return self._render_image(path, executable_path, options)
         finally:
             self._server.stop()
             self.host, self.port, self._server = kept
 
-    def _save_png(self, client, path, scene, width, height, transparent, trim, padding, colorbars,
-                  colorbar_position, executable_path):
+    def _render_image(self, path, executable_path, options):
+        from .client import SceneClient
+
         kept = self._server.control.token
         token = self._server.control.token = kept or secrets.token_hex(16)
         try:
-            [shot] = self._server.wait(lambda: client(self._local_url() + self.base_path, token).render_scene(
-                scene=scene, width=width, height=height, max_size=max(width, height), format='png',
-                transparent=transparent, trim=trim, padding=padding, colorbars=colorbars,
-                colorbar_position=colorbar_position, executable_path=executable_path))
+            [shot] = self._server.wait(lambda: SceneClient(self._local_url() + self.base_path, token).render_scene(
+                executable_path=executable_path, **options))
         finally:
             self._server.control.token = kept
         if not shot['ready']:
@@ -847,7 +906,7 @@ class Viewer:
         document = json.loads(Path(path).read_text(encoding='utf-8'))
         return self._server.wait(lambda: Dataset(self, self)._set_scene(document))
 
-    def export_html(self, path, slices=None, *, scene=None, bits=8, compact=True):
+    def export_html(self, path, slices=None, *, scene=None, bits=8, compact=True, data=None):
         """Write this dataset's scene as one HTML file that opens with a double click: no Python,
         server or network. The reader can turn it, change colormaps, clim, opacity and visibility,
         clip, save images and move the slices among the exported positions.
@@ -862,15 +921,22 @@ class Viewer:
         (about twice the size); layers added with another ``encoding`` keep it. ``compact=True`` stores meshes in small integer steps (at most 0.02
         samples and 1/2000 of the clim); False keeps them exact. The rest is lossless.
 
+        ``data``: a folder for the slices, meshes and page code, instead of putting them in the
+        file. Pages exported to the same folder share what is equal, and a page loads a slice when
+        it is moved there: for a site with many scenes of the same data. Such a page needs a web
+        server (it does not open with a double click), with the folder at the same relative place.
+
         Works before ``show()`` and while serving. Not in the file: volume rendering, callbacks,
         other datasets of a comparison (export each). The values shown can be read from the file.
         Returns ``{path, bytes, slices, sizes}``; ``sizes``: bytes of the slices, of each object
-        and of the page code.
+        and of the page code. With ``data``: ``sizes`` is as in one file, ``bytes`` the page alone, and ``data`` has the
+        folder's ``path``, the ``files`` and ``bytes`` this page uses, and the bytes ``written``
+        (the rest was there already).
         """
         from .output.export import build_html
+        from .output.shared import write_html
         text, report = build_html(self, slices, scene=scene, bits=bits, compact=compact)
-        Path(path).write_text(text, encoding='utf-8', newline='\n')
-        return dict(path=str(path), **report)
+        return {**report, **write_html(path, text, data)}
 
     def stop(self, wait=True):
         """Stop serving (open pages lose their connection). ``wait``: return once the port

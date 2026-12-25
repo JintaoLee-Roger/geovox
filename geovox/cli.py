@@ -89,6 +89,7 @@ def main(argv=None):
                    help='--no-controls hides Settings, e.g. to show a scene to others')
     p.add_argument('--axes', choices=('coordinate', 'index'), nargs='?', const='coordinate',
                    help='show axes; numbers as data coordinates (default) or sample indices')
+    p.add_argument('--volume-rendering', action='store_true', help='also show the volume as a translucent cloud')
     a = p.parse_args(argv)
     if a.volume == 'guide':
         from . import guide
@@ -110,7 +111,8 @@ def main(argv=None):
         app = App(a.volume, a.host, a.port, cmap=a.cmap, mask_cmap=a.mask_cmap, compression=a.compression,
                   embed_origins=a.embed_origin, base_path=a.base_path,
                   open_browser=_can_dialog(a.host) if a.browser is None else a.browser,
-                  view_options=dict(axes=dict(labels=a.axes) if a.axes else False, controls=a.controls))
+                  view_options=dict(axes=dict(labels=a.axes) if a.axes else False, controls=a.controls,
+                                    volume_rendering=a.volume_rendering))
         if not _is_loopback(a.host):
             print(f'warning: everyone who can reach {a.host}:{a.port} can read the volumes in {app.root}')
         try:
@@ -123,7 +125,8 @@ def main(argv=None):
         data, how = _load(volume, {k: v for k, v in given.items() if v is not None})
         v = Viewer(coordinates=getattr(data, 'coordinates', None), host=a.host, port=a.port, compression=a.compression,
                    embed_origins=a.embed_origin, base_path=a.base_path,
-                   axes=dict(labels=a.axes) if a.axes else False, clip=clip or None, controls=a.controls)
+                   axes=dict(labels=a.axes) if a.axes else False, clip=clip or None, controls=a.controls,
+                   volume_rendering=a.volume_rendering)
         v.add_volume(data, name=getattr(data, 'title', None) or _name(volume), cmap=a.cmap, encoding=a.encoding, pos=positions)
         v.layers[0].title_amplitude()
         base = how or dict(shape=list(v.shape), order='ixt')

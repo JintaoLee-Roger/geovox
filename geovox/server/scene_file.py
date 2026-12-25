@@ -27,10 +27,14 @@ def _dump_object(asset, origin):
     part = lambda name, dtype: np.frombuffer(payload[slice(*parts[name])], dtype)
     positions = _numbers(asset.positions() + (0 if origin is None else origin), 9 if origin is None else 13)
     out = {k: meta[k] for k in ('id', 'name', 'kind', 'color', 'opacity', 'units', 'visible', *STYLE[kind])}
-    if kind == 'lines':  # one list of vertices per line
-        segments = np.frombuffer(payload, '<u4', 2 * meta['segments'], 12 * n).reshape(-1, 2)
-        starts = segments[np.r_[True, segments[1:, 0] != segments[:-1, 1]], 0].tolist() + [n]
-        positions = [positions[a:b] for a, b in zip(starts, starts[1:])]
+    if kind == 'lines':
+        segments = part('segments', '<u4').reshape(-1, 2)
+        cuts = [*segments[np.r_[True, segments[1:, 0] != segments[:-1, 1]], 0].tolist(), n]
+        joined = np.delete(np.arange(n), np.array(cuts[1:]) - 1)
+        if np.array_equal(segments, np.stack([joined, joined + 1], -1)):  # polylines: one list of vertices each
+            positions = [positions[a:b] for a, b in zip(cuts, cuts[1:])]
+        else:
+            out['segments'] = segments.tolist()
     out['positions'] = positions
     if meta['values']:
         out.update(values=_numbers(part('values', '<f4')), cmap=meta['cmap'], clim=meta['clim'])
@@ -48,7 +52,7 @@ def load_object(item):
     style = dict(item)
     object_id, kind, name, positions = (style.pop(k) for k in ('id', 'kind', 'name', 'positions'))
     array = lambda values: np.array(values, dtype=np.float32)  # None -> NaN
-    if kind == 'points':
+    if kind == 'points' or 'segments' in style:
         positions = np.array(positions, dtype=np.float64)
     else:
         positions = [np.array(line, dtype=np.float64) for line in positions]

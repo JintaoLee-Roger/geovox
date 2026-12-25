@@ -11,6 +11,7 @@
 """
 
 import asyncio
+import base64
 import dataclasses
 import itertools
 from contextvars import ContextVar
@@ -25,13 +26,14 @@ from uuid import uuid4
 import numpy as np
 
 from .. import colormaps
-from ..core import fields
+from ..core import fields, region
 from ..core.geometry import Geometry, polylines
 from . import scene_file
 from .protocol import frame, lut_frames
 
 log = logging.getLogger(__name__)
 _pick_context = ContextVar('geovox_pick', default=None)
+MAX_UPLOAD = 2 ** 28    # bytes of large data (pictures) a page may have on the way
 SCENE_LOG_LIMIT = 200  # update_scene patches kept one by one; older ones are merged
 
 
@@ -173,6 +175,15 @@ def kept_patch(viewer):
     return patch
 
 
+def checked_patch(viewer, patch, missing='error'):
+    """``fields.validate`` for a patch of the dataset; volume rendering that cannot fit is an error."""
+    patch, skipped = fields.validate(viewer, patch, missing=missing)
+    if (patch.get('volume') or {}).get('enabled'):
+        clip = {**viewer.view['clip'], **kept_patch(viewer).get('clip', {}), **patch.get('clip', {})}
+        region.check_rendering(region.region_box(clip, viewer.shape))
+    return patch, skipped
+
+
 def current_scene(viewer):
     """What a page opened now shows, as one patch: the settings of the program, then the
     update_scene patches kept. A camera distance of None: the page fits the scene into its
@@ -187,7 +198,7 @@ def current_scene(viewer):
         camera=dict(camera, fov=view['fov'], axis_scales=view['axis_scales']),
         interaction=dict(probe=view['show_probe'], pick=view['show_pick'], **{k: view[k] for k in (
             'intersection_lines', 'line_color', 'line_width', 'drag_mode', 'full_res_drag', 'selected_axis')}),
-        axes=view['axes'], clip=view['clip'],
+        axes=view['axes'], clip=view['clip'], **({'volume': view['volume']} if view['volume'] else {}),
         slices=[dict(id=i, axis=a, index=int(p), visible=view['slice_visible'][a] and i not in v.hidden_slices)
                 for i, a, p in zip(v.slice_ids, v.slice_axes, v.pos)],
         layers=[dict(l.meta(), kind='rgba' if l.encoding == 'rgba' else 'mask' if l.overlay else 'volume')
@@ -223,6 +234,7 @@ class Page:
         self.render_tag = None  # set for headless render_scene pages
         self.ready = False      # first preview shown; commands can be relayed
         self.started = False    # initial state sent; pushes are queued from now on
+        self.link = None        # its binary frames, see server._Link
         self._ws = ws
         self._loop = asyncio.get_running_loop()
         self._outbox = asyncio.Queue()
@@ -231,6 +243,8 @@ class Page:
         self._pick_revision = 0
         self.export = None      # (key, HTML) made for this page (Save HTML), until the next one
         self._exporting = False
+        self.figure = None      # (key, PDF) made for this page (Save PDF), until the next one
+        self.uploads = {}       # id: bytearray, large data the page sends in parts
 
     @property
     def dataset(self):
@@ -327,7 +341,12 @@ class Page:
                 if 'not ready after' not in str(exc):  # e.g. objects failed to load
                     raise
                 log.info('geovox: capturing before ready: %s', exc)  # flagged ready=False
-        return await self._relay('capture', dict(options, wait_for_detail=False))
+        large = options.get('pixels') is not None or options.get('format') == 'pdf'
+        result = await self._relay('capture', dict(options, wait_for_detail=False), 300 if large else 30)
+        if 'image_upload' in result:  # too large for one message of the page
+            data = self.uploads.pop(result.pop('image_upload'))
+            result['image'] = f'data:{result.pop("image_type")};base64,' + base64.b64encode(data).decode()
+        return result
 
     async def pick(self, x, y):
         """Pick at viewport coordinates in [0, 1] (top left = 0, 0) on this page."""
@@ -363,6 +382,28 @@ class Page:
             self._post(dict(type='export_ready', error=str(exc) or type(exc).__name__))
         finally:
             self._exporting = False
+
+    def _receive_upload(self, upload_id, data):
+        """One more part of large data from the page; it is taken by the message that names it."""
+        part = base64.b64decode(data, validate=True)
+        if sum(map(len, self.uploads.values())) + len(part) > MAX_UPLOAD:
+            self.uploads.clear()
+            raise ValueError('the page sent too much data')
+        self.uploads.setdefault(upload_id, bytearray()).extend(part)
+
+    async def _run_figure(self, upload_id, figure):
+        """Save PDF in the page: its picture (uploaded, if there is one) and the lines and text over it as a file."""
+        try:
+            from ..output.pdf import write_pdf
+            picture = self.uploads.pop(upload_id, None)
+            if picture is None and any(op['kind'] == 'image' for op in figure['ops']):
+                raise ValueError('the picture did not arrive')
+            made = await asyncio.to_thread(write_pdf, bytes(picture or b''), figure, self.viewer.name)
+            self.figure = (uuid4().hex, made)
+            self._post(dict(type='figure_ready', id=upload_id, key=self.figure[0]))
+        except Exception as exc:
+            log.warning('geovox: PDF failed', exc_info=True)
+            self._post(dict(type='figure_ready', id=upload_id, error=str(exc) or type(exc).__name__))
 
     def _dispatch_message(self, message_id, message):
         return asyncio.create_task(self._run_message(message_id, message))
@@ -533,7 +574,7 @@ class Dataset:
         if _stale():
             return False
         v = self.viewer
-        patch, skipped = fields.validate(v, patch, missing=missing)
+        patch, skipped = checked_patch(v, patch, missing)
         if not patch:
             return dict(revision=v._revision, skipped=skipped, views=0)
         revision = self._push('scene_update', patch=patch, origin=origin)
@@ -594,21 +635,28 @@ class Dataset:
     async def upsert_lines(self, object_id, lines, *, name=None, **style):
         """Add or replace lines: one polyline (n, 3) or a list of them. style: color, width,
         opacity, values + cmap/clim, colors, attributes (per vertex; a list per line or one
-        array for all vertices), visible."""
+        array for all vertices), visible. ``segments`` (m, 2): pairs of vertex indices, with
+        ``lines`` the (n, 3) vertices, as in ``Viewer.add_lines``."""
         return await self._call(self._upsert, object_id, lines, 'lines', name, style)
 
-    async def update_arrays(self, object_id, *, positions=None, values=None, colors=None,
-                            attributes=None, uv=None, texture=None):
+    async def update_arrays(self, object_id, *, positions=None, faces=None, values=None, colors=None,
+                            face_values=None, face_colors=None, attributes=None, uv=None, texture=None):
         """Replace arrays of a points, lines or mesh object in place: ``positions`` (n, 3),
         ``values`` (n,), ``colors`` (n, 3|4), ``attributes`` {name: (n,)} for some of its
-        attributes. The vertex count and the topology (faces, segments) stay, and so does
-        the style; pages update the arrays without rebuilding the object (e.g. one frame of
-        a simulation). A textured mesh also takes ``uv`` (n, 2) and ``texture`` of the same
-        size (e.g. an oblique section moved: new values, same mesh). A changed count,
-        topology or texture size needs an upsert."""
+        attributes; of a mesh with values or colors per triangle ``face_values`` (m,), ``face_colors``
+        (m, 3|4). The style stays, only the given arrays are sent, and pages keep showing the old
+        object until the new arrays are there (e.g. one frame of a simulation).
+
+        A mesh may also change its topology: ``faces`` (m, 3), with as many triangles and vertices as
+        needed. Arrays that go with a changed number have to be given too, e.g. an isosurface at another
+        value: ``update_arrays(id, positions=vertices, faces=faces, values=values)``.
+
+        A textured mesh also takes ``uv`` (n, 2) and ``texture`` of the same size (e.g. an oblique
+        section moved: new values, same mesh). Another number of points or line vertices, or another
+        texture size, needs an upsert."""
         return await self._call(self._update_arrays, object_id,
-                                dict(positions=positions, values=values, colors=colors,
-                                     attributes=attributes, uv=uv, texture=texture))
+                                dict(positions=positions, faces=faces, values=values, colors=colors, face_values=face_values,
+                                     face_colors=face_colors, attributes=attributes, uv=uv, texture=texture))
 
     async def _update_arrays(self, object_id, arrays):
         if _stale():
@@ -618,7 +666,7 @@ class Dataset:
             raise KeyError(f'no object {object_id!r}')
         if object_id in self.viewer._runtime_pending:
             raise RuntimeError(f'object {object_id!r} is being replaced by an upsert')
-        before = asset.meta.get('version'), asset.payload
+        before = asset.meta.get('version'), asset.payload, asset.parts()
         parts = asset.update_arrays(origin=self.viewer._origin, **arrays)
         asset.keep_version(*before)
         asset.meta['version'] = next(_versions)
@@ -626,7 +674,8 @@ class Dataset:
         return asset.meta
 
     async def upsert_mesh(self, object_id, vertices, faces, *, name=None, **style):
-        """Add or replace a triangle mesh (vertices in sample indices)."""
+        """Add or replace a triangle mesh (vertices in sample indices). style: as ``Viewer.add_mesh``,
+        e.g. values + cmap/clim (one per vertex) or face_values (one per triangle)."""
         return await self._call(self._upsert, object_id, vertices, faces, name, style)
 
     async def _upsert(self, object_id, points, faces, name, style):
@@ -647,7 +696,7 @@ class Dataset:
             if not lines:
                 return Geometry.build(object_id, name or object_id, points, faces=faces, **style)
             per_vertex = {k: style.pop(k, None) for k in ('values', 'colors', 'attributes')}
-            vertices, segments, per_vertex = polylines(points, **per_vertex)
+            vertices, segments, per_vertex = polylines(points, style.pop('segments', None), **per_vertex)
             return Geometry.build(object_id, name or object_id, vertices, segments=segments,
                                   **per_vertex, **style)
 
@@ -686,8 +735,8 @@ class Dataset:
         self._push('geometry_removed', id=object_id)
         return existed
 
-    async def upsert_mesh_layer(self, object_id, name, values, **style):
-        """Color a mesh by more per-vertex values. style: cmap, clim, alpha, visible;
+    async def upsert_mesh_layer(self, object_id, name, values=None, **style):
+        """Color a mesh by more values, one per vertex (or ``face_values=``, one per triangle). style: cmap, clim, alpha, visible;
         see ``Viewer.add_mesh_layer``."""
         return await self._call(self._upsert_mesh_layer, object_id, name, values, style)
 
@@ -834,9 +883,10 @@ class Dataset:
             v._previews.drop(found.name)
             frames = () if patch is None else [frame(
                 dict(type='preview_patch', layer=found.id, stride=v._stride, start=patch[0],
-                     origin=[lo for lo, _ in found._pbox]),
+                     origin=[lo for lo, _ in found._pbox], q=patch[3]),
                 [(found.id, patch[1], patch[2])], compress=v.compression == 'auto')]
             self._push('region_changed', frames, frames_first=True, box=box, layer=found.name)
+            self.hub._server.finish_previews(v)
         return True
 
     async def _rescale_layer(self, layer, data, value_range, clim):
@@ -858,7 +908,8 @@ class Dataset:
             await asyncio.to_thread(new.prepare, v._stride, v._base_box)
             if _stale():
                 return False
-            for key in ('data', '_pv', '_pbox', 'vrange', 'vrange_source', 'qlo', 'qscale', 'clim', 'value_range', 'generation', 'encoding'):
+            for key in ('data', '_pv', '_pbox', 'vrange', 'vrange_source', 'qlo', 'qscale', 'clim', 'value_range',
+                        'generation', 'encoding', 'estimated', 'unsettled', '_reading', '_turns', '_own_clim', '_guessed'):
                 setattr(found, key, getattr(new, key))
             found.scale = next(_scales)
             v.overrides = {k: d for k, d in v.overrides.items() if k[0] != found.name}
@@ -866,9 +917,25 @@ class Dataset:
             _forget(v, lambda p: fields.forget_layer_clim(p, found.name))  # clim in the old units
             # pages rebuild their layers (view kept, clim of this layer dropped) and fetch the
             # previews again (unchanged ones come from the HTTP cache)
-            frames = [f for l in v.layers for f in lut_frames(v, l)]
-            self._push('layers_reset', frames, layers=[l.meta() for l in v.layers])
+            self._reset_layers()
+            self.hub._server.finish_previews(v)
         return True
+
+    def _reset_layers(self):
+        v = self.viewer
+        frames = [f for l in v.layers for f in lut_frames(v, l)]
+        self._push('layers_reset', frames, layers=[l.meta() for l in v.layers])
+
+    def _restyled(self, layer):
+        """The estimated range of a layer that is still being read turned out to be another."""
+        self.viewer._previews.drop(layer.name)
+        self._reset_layers()
+
+    def _preview_ready(self, layer, news):
+        if news == 'style':
+            self._restyled(layer)
+        else:
+            self._push('preview_ready', layer=layer.meta())
 
     async def add_layer(self, data, name=None, kind='mask', **style):
         """Add a volume layer to every page of this dataset, e.g. a new prediction.
@@ -893,6 +960,7 @@ class Dataset:
             v._commit_layer(layer)
             # the page adds the layer, takes the colormap, then fetches the layer's preview
             self._push('layer_added', lut_frames(v, layer), layer=layer.meta())
+            self.hub._server.finish_previews(v)
         return layer.meta()
 
     async def remove_layer(self, layer):
@@ -921,6 +989,5 @@ class Dataset:
             _forget(v, lambda p: fields.forget_layer(p, found.name, volume=rendered))
             # the pages rebuild their layers in place (view kept) and fetch the previews
             # again (unchanged ones come from the HTTP cache)
-            frames = [f for l in v.layers for f in lut_frames(v, l)]
-            self._push('layers_reset', frames, layers=[l.meta() for l in v.layers])
+            self._reset_layers()
         return dict(removed=found.name, layers=[l.name for l in v.layers])

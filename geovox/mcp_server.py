@@ -71,7 +71,8 @@ async def stats(
     axis: Axis | None = None, index: int | None = None,
     region: dict[str, tuple[int, int]] | None = None, exact: bool = False,
 ) -> dict[str, Any]:
-    """Min/max/mean/std, percentiles, suggested_clim and label counts.
+    """Min/max/mean/std, percentiles, suggested_clim and label counts, for orientation. Numbers and
+    statements you report are better computed in Python from the original data.
 
     axis + index: one slice. region {'x': [start, stop), ...}: a box. Neither: the whole volume.
     Check ``complete`` in each layer: false means a volume above 256 Mi samples was only sampled
@@ -222,6 +223,9 @@ async def export_html(
     pane: str | None = None,
     bits: Literal[8, 16] = 8,
     compact: bool = True,
+    data: Annotated[str | None, Field(description=(
+        'Folder for the slices, meshes and page code instead of the file itself. Pages exported to '
+        'the same folder share equal data; they need a web server'))] = None,
 ) -> dict[str, Any]:
     """Write a dataset's scene as one HTML file on this machine, to send to people: it opens with
     a double click, without Python or a server. They can turn it, change colors, clip, and move the
@@ -229,8 +233,10 @@ async def export_html(
 
     Slices take about one byte per sample and layer, so choose a few positions and tell the user
     the size (the result lists it by part). bits=16: finer values, about twice the size.
-    compact=False: exact mesh coordinates and values, larger. The file contains the data shown."""
-    return await SceneClient().export_html(path, slices, scene=scene or None, pane=pane, bits=bits, compact=compact)
+    compact=False: exact mesh coordinates and values, larger. The file contains the data shown.
+    data: only for scenes put on a website, several of the same data."""
+    return await SceneClient().export_html(path, slices, scene=scene or None, pane=pane, bits=bits, compact=compact,
+                                           data=data)
 
 
 @mcp.tool()
@@ -272,15 +278,17 @@ async def upsert_points(
           'vertices or a list of polylines. values (one per vertex, in order) + cmap color them by '
           'value; otherwise color is a name or #rrggbb; width in pixels, or in samples with '
           'units="samples" (grows when zooming in). labels: one text per line (e.g. well names), '
-          'shown at its first vertex with show_labels=true. ' + WRITE_SCOPE)
+          'shown at its first vertex with show_labels=true. For grid edges give segments, pairs of '
+          'vertex indices, with lines as one list of vertices. ' + WRITE_SCOPE)
 async def upsert_lines(
     object_id: str, lines: list[Point] | list[list[Point]], pane: str | None = None,
     name: str | None = None, color: str | None = None, width: float | None = None,
     opacity: float | None = None, values: list[float] | None = None, cmap: str | None = None,
     units: Literal['pixels', 'samples'] | None = None,
     labels: list[str] | None = None, show_labels: bool | None = None,
+    segments: list[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
-    style = {k: v for k, v in dict(name=name, color=color, width=width, opacity=opacity,
+    style = {k: v for k, v in dict(name=name, color=color, width=width, opacity=opacity, segments=segments,
                                    values=values, cmap=cmap, units=units, labels=labels,
                                    show_labels=show_labels).items() if v is not None}
     return await SceneClient().upsert_lines(object_id, lines, pane=pane, **style)
@@ -288,26 +296,32 @@ async def upsert_lines(
 
 @mcp.tool(description='Replace arrays of a points, lines or mesh object in place, without '
           'rebuilding it: positions (one [x, y, z] per vertex), values, colors ([r, g, b(, a)] in '
-          '[0, 1]) or some of its attributes. The vertex count, topology and style stay; a '
-          'different count needs an upsert. ' + WRITE_SCOPE)
+          '[0, 1]) or some of its attributes. The style stays. A mesh colored per triangle takes '
+          'face_values / face_colors. With faces a mesh gets new triangles; if the number of vertices or '
+          'triangles changes, give everything that goes with it. ' + WRITE_SCOPE)
 async def update_arrays(
     object_id: str, pane: str | None = None, positions: list[Point] | None = None,
     values: list[float] | None = None, colors: list[list[float]] | None = None,
-    attributes: dict[str, list[float]] | None = None,
+    attributes: dict[str, list[float]] | None = None, faces: list[tuple[int, int, int]] | None = None,
+    face_values: list[float] | None = None, face_colors: list[list[float]] | None = None,
 ) -> dict[str, Any]:
-    return await SceneClient().update_arrays(object_id, positions=positions, values=values,
-                                             colors=colors, attributes=attributes, pane=pane)
+    return await SceneClient().update_arrays(object_id, positions=positions, values=values, colors=colors,
+                                             attributes=attributes, faces=faces, face_values=face_values,
+                                             face_colors=face_colors, pane=pane)
 
 
 @mcp.tool(description='Add or replace a triangle mesh (vertices in sample indices, faces as vertex '
-          'triples). ' + WRITE_SCOPE)
+          'triples), in one color, or colored with cmap and clim by values (one per vertex) or face_values '
+          '(one per triangle, constant over it). ' + WRITE_SCOPE)
 async def upsert_mesh(
     object_id: str, vertices: list[Point], faces: list[tuple[int, int, int]], pane: str | None = None,
     name: str | None = None, color: str | None = None,
     opacity: float | None = None, lighting: bool | None = None,
+    values: list[float] | None = None, face_values: list[float] | None = None,
+    cmap: str | None = None, clim: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
-    style = {k: v for k, v in dict(name=name, color=color, opacity=opacity,
-                                   lighting=lighting).items() if v is not None}
+    style = {k: v for k, v in dict(name=name, color=color, opacity=opacity, lighting=lighting, values=values,
+                                   face_values=face_values, cmap=cmap, clim=clim).items() if v is not None}
     return await SceneClient().upsert_mesh(object_id, vertices, faces, pane=pane, **style)
 
 

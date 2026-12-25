@@ -40,6 +40,31 @@ Choose how many more slice positions to include; the largest possible size is sh
 From another process: `await client.export_html(path, slices, pane=...)`
 (written where the client runs), or the MCP tool of the same name.
 
+## Many scenes on a website
+
+A page of documentation with ten scenes of one volume does not need ten copies of it. With `data`,
+the slices, meshes and page code go to a folder, and pages exported to the same folder share
+whatever is equal:
+
+```python
+fault.export_html("demos/fault.html", slices=slices, data="demos/data")
+horizon.export_html("demos/horizon.html", slices=slices, data="demos/data")   # the same seismic: stored once
+```
+
+- Each layer of a slice is a file of its own, so a mask or another colormap does not store the seismic again.
+- A page loads a slice when it is moved there, not all of them at the start.
+- Files are named after their content: exporting again writes only what changed. Files that no page
+  uses any more stay; to clear them, delete the folder and export all pages again.
+- Keep the folder at the same place relative to the pages. They need a web server (GitHub Pages is
+  enough) and do not open with a double click: to send a scene to someone, leave `data` out.
+
+`report["data"]` tells how many bytes the page uses there and how many were new. Put such a page in
+another one with an iframe; `loading="lazy"` waits until the reader scrolls to it:
+
+```html
+<iframe src="https://example.org/demos/fault.html" loading="lazy" width="100%" height="500"></iframe>
+```
+
 ## Show it to others
 
 To let people turn, zoom and move slices but not change the display, hide Settings:
@@ -52,7 +77,30 @@ or `geovox volume.zarr --no-controls`, or add `?controls=0` to the address of a 
 page or an exported file. This also turns off the keys that change the display (z, f, d). It keeps
 the page tidy; it is not access control.
 
+Pages and exported files have a small "Powered by geovox" link in the corner; images do not.
+`Viewer(credit=False)` or `?credit=0` removes it.
+
 ## Figures
+
+For a paper, save a PDF:
+
+```python
+v.save_pdf("figure.pdf")                 # 2560 pixels on the longer side
+v.save_pdf("figure.pdf", pixels=3840, scene={"camera": {"azimuth": -50, "elevation": 30}})
+```
+
+- **Vector**: axis lines, numbers, names, labels, the grid and the colorbar are lines and text, sharp at
+  any size and editable in Illustrator or Inkscape. Fonts are embedded.
+- **High resolution**: the 3D scene is an image in it, drawn again at the size you ask for from slices
+  read as finely as that needs. The size of a window does not matter.
+
+`pixels` (256–8000) counts the longer side of the scene; the colorbar comes on top. Printed 18 cm long,
+2560 are 360 dpi; smaller panels of a figure need fewer. `width` and `height` are the size of the page
+the figure is drawn from: a smaller page gives larger text for the same picture. Trimming cuts empty
+margins only: what the camera leaves outside the page is not in the figure, so zoom out if something is
+cut off. In a scene with wireframe meshes their lines stay one pixel wide, so save those with fewer pixels.
+
+An image:
 
 ```python
 v.save_png("figure.png", width=2400, height=1600, transparent=True, trim=True,
@@ -61,8 +109,9 @@ v.save_png("figure.png", width=2400, height=1600, transparent=True, trim=True,
 ```
 
 It works before `show()` and while serving, opens no window and changes no open page. Without
-`trim` and `colorbars` the image is exactly `width` × `height` pixels (at most 4096). It needs a
-local Chrome, Edge or Chromium.
+`trim` and `colorbars` the image is exactly `width` × `height` pixels (at most 4096). With `pixels=2560`
+its longer side has that many instead, with the proportions of a `width` × `height` page. Both need a
+local Chrome, Edge or Chromium. A trimmed image leaves out the orientation widget of the axes.
 
 From another process or for several datasets, `client.render_scene` starts a headless local Chrome/Edge, applies a scene and returns the image —
 useful for batch figures and for agents:
@@ -77,10 +126,26 @@ useful for batch figures and for agents:
 )
 ```
 
-`capture` (an open page) and `render_scene` wait until the slices have their full resolution, and give
-PNG or JPEG. `colorbars=[...]` draws colorbars with matplotlib beside the image.
+`capture` (an open page) and `render_scene` wait until the slices have the resolution the page needs, and
+give PNG, JPEG or PDF. These options are for both:
 
-In the browser, **Save PNG** (`s` / `Ctrl+S`) exports a transparent, trimmed image.
+| Option | |
+| --- | --- |
+| `format="pdf"` | As `save_pdf` |
+| `pixels=2560` | The longer side, whatever the size of the page (`max_size` is then not used) |
+| `colorbar=True` | The colorbar the page shows, beside the image; also in a PDF |
+| `colorbars=[...]` | Colorbars of the layers named, drawn with matplotlib; not in a PDF |
+| `dark_text=True` | With `transparent=True`: text for a light page, whatever the background is here |
+
+The MCP tools give JPEG and PNG without `pixels`: for a figure, an agent runs `save_pdf` or `client.capture`
+in Python.
+
+In the browser, **Settings → Save** gives a **PDF** or a **PNG** (also `s` / `Ctrl+S`): transparent,
+trimmed, with the colorbar shown in the page on its right (none when it is switched off). Choose the
+resolution there: 640 to 7680 pixels on the longer side, whatever the size of the window. Text is
+dark, for a light page, whatever the background here; there are options to keep it in the color shown and
+to leave the colorbar out. **Colorbar** saves the colorbar alone, as a PDF too, to place it yourself.
+The server makes the PDF, so an exported page saves PNG only.
 
 ## Come back to a view
 

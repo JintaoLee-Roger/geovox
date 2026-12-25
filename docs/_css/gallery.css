@@ -1,0 +1,20 @@
+/* The pages in docs/gallery */
+.gv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 20px 18px; margin: 12px 0 8px; }
+.gv-grid a { position: relative; display: block; color: inherit; text-decoration: none; font-size: 14px; line-height: 1.35; }
+.gv-grid img { display: block; width: 100%; height: auto; margin-bottom: 6px; border: 1px solid var(--color-background-border);
+  border-radius: 6px; background: #fff; }
+.gv-grid a:hover img, .gv-grid a:focus-visible img { border-color: var(--color-link); }
+.gv-grid b { position: absolute; top: 7px; right: 7px; padding: 1px 7px; border-radius: 4px; background: #1d4ed8; color: #fff; font-size: 12px; }
+.gv-row { display: grid; grid-template-columns: 200px 1fr; gap: 20px; padding: 18px 0; border-top: 1px solid var(--color-background-border); }
+.gv-row img { display: block; width: 100%; height: auto; border: 1px solid var(--color-background-border); border-radius: 6px; background: #fff; }
+.gv-row a { text-decoration: none; }
+.gv-row a.gv-name { color: var(--color-foreground-primary); font-size: 1.2em; font-weight: 600; }
+.gv-row ul { margin: 6px 0 0; padding: 0; list-style: none; columns: 2; font-size: 14px; line-height: 1.9; }
+@media (max-width: 600px) { .gv-row { grid-template-columns: 110px 1fr; } .gv-row ul { columns: 1; } }
+.gv-stage { position: relative; aspect-ratio: 4 / 3; border: 1px solid var(--color-background-border); border-radius: 6px; overflow: hidden; background: #fff; }
+.gv-stage iframe { width: 100%; height: 100%; border: 0; display: block; }
+.gv-stage button { position: absolute; inset: 0; width: 100%; padding: 8px; border: 0; background: #fff; cursor: pointer; }
+.gv-stage img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.gv-picture { display: block; width: 100%; height: auto; border-radius: 6px; background: #fff; }
+.gv-stage span { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 8px 16px; border-radius: 6px;
+  background: #1d4ed8; color: #fff; font: 600 15px system-ui, sans-serif; white-space: nowrap; }
