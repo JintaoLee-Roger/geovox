@@ -211,6 +211,9 @@ ranges or names. A slice written by `update_slice` stays until `refresh_layer` r
 place (the data owner's data wins). Where two written slices of a layer cross, `sample` and `stats`
 use the one written last.
 
+Give points, lines and meshes as NumPy arrays: they are sent in binary form, a million triangles in about a tenth of a
+second. Python lists are sent as text, which is fine for a few points.
+
 `stats` looks at every sample of the slice, `region` or whole volume. A whole volume above 256 Mi
 samples is only sampled: `complete` is then false, label counts are named `sampled_labels`, and thin features, such as a fault one sample
 wide, can be missing from the counts. `exact=True` reads all of it (only the percentiles still come from the samples).

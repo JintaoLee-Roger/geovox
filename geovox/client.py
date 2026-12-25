@@ -38,6 +38,43 @@ from websockets.asyncio.client import connect
 from .core.urls import normalize_base_path
 
 
+MESSAGE_BYTES = 2**28  # the largest message the server takes: ``CONTROL_MESSAGE_BYTES`` there
+POSITIONS, INDICES = ('points', 'lines', 'vertices'), ('faces', 'segments')
+ARRAYS = POSITIONS + INDICES + ('values', 'colors', 'face_values', 'face_colors', 'uv', 'texture')
+
+
+def _packed(name, array):
+    """The array in the smallest type that gives the server the same object."""
+    if array.dtype.kind == 'f':  # map coordinates need float64, everything else is drawn as float32
+        dtype = '<f8' if name in POSITIONS and array.dtype.itemsize > 4 else '<f4'
+    elif name in INDICES and array.dtype.kind in 'iu' and array.size and array.min() >= 0 and array.max() < 2**32:
+        dtype = '<u4'
+    else:
+        dtype = array.dtype.newbyteorder('<')
+    return array.astype(dtype, copy=False)
+
+
+def _take_arrays(args):
+    """``(args, arrays)``: the numeric NumPy arrays of an object taken out of the arguments of its command, as
+    ``[path, array, sizes]``; ``sizes`` of the parts, if it was a list of arrays, such as one per line."""
+    arrays = []
+
+    def rest(path, name, value):
+        parts = value if isinstance(value, (list, tuple)) else [value]
+        if (not parts or any(not isinstance(p, np.ndarray) or p.dtype.kind not in 'biuf' or not p.ndim for p in parts)
+                or any(p.shape[1:] != parts[0].shape[1:] for p in parts)):
+            return True
+        whole = value if parts is not value else np.concatenate(parts)
+        arrays.append([path, _packed(name, whole), None if parts is not value else [len(p) for p in parts]])
+        return False
+
+    plain = {k: v for k, v in args.items() if k not in ARRAYS or rest([k], k, v)}
+    if isinstance(args.get('attributes'), dict):
+        plain['attributes'] = {k: v if rest(['attributes', k], 'attributes', v) else None  # their order counts
+                               for k, v in args['attributes'].items()}
+    return plain, arrays
+
+
 def _plain(value):
     """numpy arrays / scalars -> JSON-friendly Python values."""
     if isinstance(value, np.ndarray):
@@ -65,21 +102,35 @@ class SceneClient:
         self._base_url = urlunsplit(('https' if scheme == 'wss' else 'http', url.netloc, prefix, '', ''))
         self._token = token if token is not None else os.environ.get('GEOVOX_CONTROL_TOKEN')
 
-    async def _command(self, action, view_id=None, *, binary=None, reply_timeout=60, **kwargs):
+    async def _command(self, action, view_id=None, *, binary=None, attached=(), reply_timeout=60, **kwargs):
         if not self._token:
             raise RuntimeError('Set the token used by the viewer server via token or GEOVOX_CONTROL_TOKEN')
         message = dict(action=action, view_id=view_id, args=_plain(kwargs))
         if binary is not None:
             message['binary'] = dict(dtype=binary.dtype.str, shape=list(binary.shape))
+        if attached:
+            message['arrays'] = [dict(path=path, dtype=a.dtype.str, shape=list(a.shape), sizes=sizes)
+                                 for path, a, sizes in attached]
+        text = json.dumps(message, allow_nan=False)
+        if len(text) > MESSAGE_BYTES:
+            raise ValueError(f'{action}: the lists of numbers are too long to send as text; give NumPy arrays')
+        for name, a in [('the arrays together', binary)] * (binary is not None) + [(path[-1], a) for path, a, _ in attached]:
+            if a.nbytes > MESSAGE_BYTES:
+                raise ValueError(f'{action}: {name} take {a.nbytes / 2**20:.0f} MB, and one message can have '
+                                 f'{MESSAGE_BYTES >> 20} MB; send several objects, or add it in the program of the viewer')
         async with connect(self._endpoint, additional_headers={'Authorization': 'Bearer ' + self._token},
                            open_timeout=5, close_timeout=2, max_size=2**28) as ws:
-            await ws.send(json.dumps(message, allow_nan=False))
-            if binary is not None:
-                await ws.send(binary.tobytes())
+            await ws.send(text)
+            for a in [binary] * (binary is not None) + [a for _, a, _ in attached]:
+                await ws.send(a.tobytes())
             reply = json.loads(await asyncio.wait_for(ws.recv(), reply_timeout))
         if 'error' in reply:
             raise RuntimeError(reply['error'])
         return reply['result']
+
+    async def _upsert(self, action, object_id, pane, **args):
+        args, arrays = _take_arrays(args)
+        return await self._command(action, attached=arrays, object_id=object_id, pane=pane, **args)
 
     # ---------------------------------------------------------------- data
     async def list_views(self):
@@ -299,8 +350,7 @@ class SceneClient:
 
         style: color, size, opacity, values + cmap/clim, colors, attributes, name, visible.
         """
-        return await self._command('upsert_points', None, object_id=object_id, points=points,
-                                   pane=pane, **style)
+        return await self._upsert('upsert_points', object_id, pane, points=points, **style)
 
     async def upsert_lines(self, object_id, lines, *, pane=None, **style):
         """Add or replace lines (well paths, rays, fibers): one polyline (n, 3) or a list of them.
@@ -309,15 +359,13 @@ class SceneClient:
         visible; per-vertex arrays as one array for all vertices or a list with one per line.
         segments (m, 2): pairs of vertex indices, with ``lines`` the (n, 3) vertices, e.g. grid edges.
         """
-        return await self._command('upsert_lines', None, object_id=object_id, lines=lines,
-                                   pane=pane, **style)
+        return await self._upsert('upsert_lines', object_id, pane, lines=lines, **style)
 
     async def upsert_mesh(self, object_id, vertices, faces, *, pane=None, **style):
         """Add or replace a triangle mesh (vertices in sample indices). style: color, opacity, values +
         cmap/clim (one per vertex), face_values (one per triangle), colors, face_colors, edges, ...
-        as in ``Viewer.add_mesh``."""
-        return await self._command('upsert_mesh', None, object_id=object_id, vertices=vertices,
-                                   faces=faces, pane=pane, **style)
+        as in ``Viewer.add_mesh``. Give NumPy arrays: they are sent as they are, lists as text."""
+        return await self._upsert('upsert_mesh', object_id, pane, vertices=vertices, faces=faces, **style)
 
     async def update_arrays(self, object_id, *, positions=None, faces=None, values=None, colors=None,
                             face_values=None, face_colors=None, attributes=None, uv=None, texture=None, pane=None):

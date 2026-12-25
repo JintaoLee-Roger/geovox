@@ -20,7 +20,9 @@ their own view adjustments. Commands:
 
 A command is ``{"action", "view_id"?, "args"}``. ``update_slice`` and
 ``upsert_mesh_layer`` and ``update_arrays`` may announce ``"binary": {"dtype", "shape"}`` and send the array
-as the next binary message. Replies are ``{"result": ...}`` or ``{"error": "..."}``.
+as the next binary message; ``upsert_points``, ``upsert_lines`` and ``upsert_mesh`` announce
+``"arrays": [{"path", "dtype", "shape", "sizes"}]``, arguments that follow in one binary message each (``sizes``: a
+list of arrays, joined). Replies are ``{"result": ...}`` or ``{"error": "..."}``.
 """
 
 import asyncio
@@ -106,6 +108,12 @@ class SceneControl:
                 args = dict(msg.get('args') or {})
                 if msg.get('binary') is not None:
                     args['data'] = await self._receive_array(ws, msg['binary'])
+                for spec in msg.get('arrays') or []:
+                    array, (*parents, name) = await self._receive_array(ws, spec), spec['path']
+                    inside = args
+                    for key in parents:
+                        inside = inside.setdefault(key, {})
+                    inside[name] = array if spec.get('sizes') is None else np.split(array, np.cumsum(spec['sizes'])[:-1])
                 result = await self.dispatch(msg.get('action'), msg.get('view_id'), args)
                 reply = dict(result=result)
             except asyncio.TimeoutError:  # distinct from TimeoutError on Python 3.10

@@ -362,6 +362,8 @@ environment; for rendering on a cluster; and for 1D and 2D figures.
   ([More than five layers](scenes.md#more-than-five-layers)); datasets can stand side by side.
 - Only volumes have to be regular grids. Meshes, lines and points can have any shape and position, with or without a
   volume; show irregular data that way, or resample them.
+- From another process (`SceneClient`), one array can have 256 MB. That is a mesh of about 20 million triangles; what is
+  larger can be sent as several objects. In the program of the viewer there is no such limit.
 
 ## Sharing
 
