@@ -58,6 +58,8 @@ PAGES = {'README.md': 'index.md', 'FEATURES.md': 'features.md', 'geovox/GUIDE.md
 
 def _link(target, folder, page_folder):
     url, _, anchor = target.partition('#')
+    if url.startswith(f'{SITE}gallery-files/'):  # the pictures of the README
+        return target
     if url.startswith(SITE):
         path = 'docs/' + url[len(SITE):].replace('.html', '.md')
     elif url.startswith(f'{GITHUB}/blob/main/'):

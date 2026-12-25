@@ -15,16 +15,16 @@ It opens a page of its own, goes through the slices, and its markers appear on y
 you ask: *"How far does number 5 go?"* It computes the body with whatever Python library fits, looks at the result in its
 own view, and puts it into yours.
 
-[![Two pages of one scene side by side: the user's, and the agent's with a view of its own](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/agent-loop.webp)](https://geovox.readthedocs.io/en/latest/gallery/agent.html)
+[![Two pages of one scene side by side: the user's, and the agent's with a view of its own](https://geovox.readthedocs.io/en/latest/gallery-files/agent-loop.webp)](https://geovox.readthedocs.io/en/latest/gallery/agent.html)
 
 [See it slower, as a video](https://geovox.readthedocs.io/en/latest/gallery/agent.html)
 
 Everything geovox shows works just as well without an agent, with a few lines of Python:
 
-| [![Salt, horizons and wells](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/f3-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/f3.html) | [![Channels](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/channels-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/channels.html) | [![Facies](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/facies-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/facies.html) | [![Volume rendering](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/amplitudes-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/amplitudes.html) |
+| [![Salt, horizons and wells](https://geovox.readthedocs.io/en/latest/gallery-files/f3-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/f3.html) | [![Channels](https://geovox.readthedocs.io/en/latest/gallery-files/channels-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/channels.html) | [![Facies](https://geovox.readthedocs.io/en/latest/gallery-files/facies-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/facies.html) | [![Volume rendering](https://geovox.readthedocs.io/en/latest/gallery-files/amplitudes-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/amplitudes.html) |
 | :---: | :---: | :---: | :---: |
 | [Salt, horizons and wells](https://geovox.readthedocs.io/en/latest/gallery/f3.html) | [Channels](https://geovox.readthedocs.io/en/latest/gallery/channels.html) | [Facies](https://geovox.readthedocs.io/en/latest/gallery/facies.html) | [Volume rendering](https://geovox.readthedocs.io/en/latest/gallery/amplitudes.html) |
-| [![Reservoir grid](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/reservoir-grid-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/reservoir-grid.html) | [![Rock units](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/rock-units-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/rock-units.html) | [![Flow lines](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/flow-lines-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/flow-lines.html) | [![Earthquakes](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/earthquakes-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/earthquakes.html) |
+| [![Reservoir grid](https://geovox.readthedocs.io/en/latest/gallery-files/reservoir-grid-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/reservoir-grid.html) | [![Rock units](https://geovox.readthedocs.io/en/latest/gallery-files/rock-units-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/rock-units.html) | [![Flow lines](https://geovox.readthedocs.io/en/latest/gallery-files/flow-lines-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/flow-lines.html) | [![Earthquakes](https://geovox.readthedocs.io/en/latest/gallery-files/earthquakes-small.webp)](https://geovox.readthedocs.io/en/latest/gallery/earthquakes.html) |
 | [Reservoir grid](https://geovox.readthedocs.io/en/latest/gallery/reservoir-grid.html) | [Rock units](https://geovox.readthedocs.io/en/latest/gallery/rock-units.html) | [Flow lines](https://geovox.readthedocs.io/en/latest/gallery/flow-lines.html) | [Earthquakes](https://geovox.readthedocs.io/en/latest/gallery/earthquakes.html) |
 
 [All examples in the Gallery, with their code](https://geovox.readthedocs.io/en/latest/gallery/index.html)
@@ -83,7 +83,7 @@ minutes. No viewer can change that, but it decides what you can do meanwhile. In
 - **Quick slices do not queue behind slow ones.** An inline appears while a time slice is still filling in.
 - **Moving on interrupts, coming back resumes.** Places you only passed do not pile up as work; what has been read is used again.
 
-[![A SEG-Y file of 259 GB on a USB hard disk: slices fill in while others are moved](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/large-data-loop.webp)](https://geovox.readthedocs.io/en/latest/gallery/large-data.html)
+[![A SEG-Y file of 259 GB on a USB hard disk: slices fill in while others are moved](https://geovox.readthedocs.io/en/latest/gallery-files/large-data-loop.webp)](https://geovox.readthedocs.io/en/latest/gallery/large-data.html)
 
 Videos: [a SEG-Y file of 259 GB, without LOD](https://geovox.readthedocs.io/en/latest/gallery/large-data.html) ·
 [a Zarr volume with LOD, a coarser copy inside](https://geovox.readthedocs.io/en/latest/gallery/levels.html).
@@ -99,7 +99,7 @@ moving a slice in one does the same in all. Then look at them in three ways:
   what differs blinks, so you see a small shift or a lost reflection that is easy to miss side by side.
 - **[Swipe](https://geovox.readthedocs.io/en/latest/gallery/swipe.html)**: two datasets in the same place, with a divider to drag across a fault or an event.
 
-[![Two datasets side by side, then blinking in the same place, then with a divider to swipe](https://raw.githubusercontent.com/JintaoLee-Roger/images/main/geovox/compare-loop.webp)](https://geovox.readthedocs.io/en/latest/gallery/blink-comparison.html)
+[![Two datasets side by side, then blinking in the same place, then with a divider to swipe](https://geovox.readthedocs.io/en/latest/gallery-files/compare-loop.webp)](https://geovox.readthedocs.io/en/latest/gallery/blink-comparison.html)
 
 Each dataset keeps its own overlays, horizons and bodies.
 [Comparing datasets](https://geovox.readthedocs.io/en/latest/scenes.html#comparing-datasets)
