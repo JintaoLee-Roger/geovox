@@ -84,8 +84,13 @@ Is the disk of the server slow as well? See [Large volumes on slow storage](how-
 
 | Action | Input |
 | --- | --- |
-| Rotate / pan / zoom | Left drag / right, middle or Shift+left drag / wheel |
-| Reset camera | Space |
-| Move a slice | Ctrl+left drag (or `d` for drag mode); ←/→ select axis, ↑/↓ ±1, PgUp/PgDn ±10 |
-| Stretch z / change field of view | `z` / `Z`, `f` / `F` |
-| Save a PNG | `s` or Ctrl+S (a PDF: **Settings → Save**) |
+| Rotate / pan / zoom | Left drag / right or middle drag, or Space + left drag / wheel (trackpad: two fingers, pinch) |
+| Touch screen | One finger rotates; two fingers pinch to zoom and move to pan |
+| Move a slice | Ctrl + left drag (⌘ + left drag on a Mac); or **Settings → Slices**: a plain drag, or the slice number (↑ ↓ in the field step it) |
+| Reset camera and stretch | `r` (the slices stay) |
+| Stretch z | `z` / `Z` |
+| Save a PNG | `s` (a PDF: **Settings → Save**) |
+
+A click without moving goes to `on_pick` with the keys held (Shift, Alt, ...). A view inside
+another page (Jupyter, `embedViewer`, an exported file in an iframe) takes the wheel, drags and
+keys once clicked, so the page scrolls over it; a click outside or Esc gives them back.

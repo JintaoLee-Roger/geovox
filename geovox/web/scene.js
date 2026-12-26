@@ -206,7 +206,7 @@ export class SceneState {
     viewer.onSliceMove = (slot, index) => this.report({ slices: [{ id: viewer.sliceIds[slot], index }] });
     viewer.onModeChange = () => {
       this.onChange();
-      this.report({ interaction: { drag_mode: viewer.dragMode, selected_axis: viewer.selectedAxis } });
+      this.report({ interaction: { drag_mode: viewer.dragMode } });
     };
   }
 
@@ -482,7 +482,6 @@ export class SceneState {
         drag_mode: v.dragMode,
         full_res_drag: v.fullResDrag,
         edl_strength: v.edlStrength,
-        selected_axis: v.selectedAxis,
         probe: v.probeEnabled,
         pick: v.showPick,
       },
@@ -679,7 +678,6 @@ export class SceneState {
         v.dragMode = interaction.drag_mode;
         v.onModeChange();
       }
-      if (interaction.selected_axis !== undefined) v._selectAxis(interaction.selected_axis);
       for (const { id, index, visible } of sliceChanges) {
         const slot = v.sliceIds.indexOf(id);
         if (index !== undefined) v.setPos(slot, index, settle, false);

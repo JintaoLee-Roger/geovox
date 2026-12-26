@@ -89,7 +89,7 @@ class Viewer:
                  fov=30, bg='#ffffff', coordinates=None, control_token=None,
                  mesh_lighting=True, mesh_dynamic_light=True, *, camera=None,
                  slice_visible=(True, True, True), intersection_lines=True,
-                 line_color='#ffffff', line_width=1.5, selected_axis=2,
+                 line_color='#ffffff', line_width=1.5,
                  drag_mode=False, full_res_drag=False, lighting=None, antialias=True, panel_open=False, controls=True, credit=True,
                  show_probe=False, show_pick=True, compression='auto', embed_origins=(), colorbar='auto', base_path='',
                  title=None, remember_view=True, host_dir=None, axes=False, clip=None, volume_rendering=False):
@@ -112,12 +112,12 @@ class Viewer:
         axis_scales = self._vector(axis_scales, 'axis_scales')
         if not all(axis_scales):
             raise ValueError('axis scales must be nonzero')
-        fov, line_width, selected_axis = float(fov), float(line_width), index(selected_axis)
+        fov, line_width = float(fov), float(line_width)
         if not 1 <= fov <= 179 or not math.isfinite(line_width) or line_width <= 0:
             raise ValueError('fov must be in [1, 179] and line_width must be positive')
         slice_visible = list(map(bool, slice_visible))
-        if len(slice_visible) != 3 or selected_axis not in (0, 1, 2):
-            raise ValueError('slice_visible must have three entries and selected_axis must be 0, 1 or 2')
+        if len(slice_visible) != 3:
+            raise ValueError('slice_visible must have three entries')
         try:  # normalize to hex: the browser does not know every matplotlib color name
             bg, line_color = to_hex(bg), to_hex(line_color)
         except ValueError as exc:
@@ -128,7 +128,6 @@ class Viewer:
                          camera=self._camera(camera), slice_visible=slice_visible,
                          intersection_lines=bool(intersection_lines), line_color=line_color,
                          line_width=line_width, drag_mode=bool(drag_mode), full_res_drag=bool(full_res_drag),
-                         selected_axis=selected_axis,
                          lighting=self._lighting(lighting), antialias=bool(antialias),
                          panel_open=bool(panel_open), controls=bool(controls), credit=bool(credit), show_probe=bool(show_probe),
                          show_pick=bool(show_pick),

@@ -140,7 +140,7 @@ give PNG, JPEG or PDF. These options are for both:
 The MCP tools give JPEG and PNG without `pixels`: for a figure, an agent runs `save_pdf` or `client.capture`
 in Python.
 
-In the browser, **Settings → Save** gives a **PDF** or a **PNG** (also `s` / `Ctrl+S`): transparent,
+In the browser, **Settings → Save** gives a **PDF** or a **PNG** (also `s`): transparent,
 trimmed, with the colorbar shown in the page on its right (none when it is switched off). Choose the
 resolution there: 640 to 7680 pixels on the longer side, whatever the size of the window. Text is
 dark, for a light page, whatever the background here; there are options to keep it in the color shown and

@@ -45,11 +45,10 @@ INTERACTION = dict(
     intersection_lines=BOOL,
     line_color=dict(type='color', doc='a color name or #rrggbb'),
     line_width=dict(type='number', gt=0, doc='pixels'),
-    drag_mode=dict(type='boolean', doc='slices follow a left drag without Ctrl'),
+    drag_mode=dict(type='boolean', doc='a plain left drag moves the slice under the pointer (else Ctrl, ⌘ on a Mac, + drag)'),
     full_res_drag=dict(type='boolean', doc='wait for full-resolution slices while dragging'),
-    selected_axis=dict(type='axis'),
     probe=dict(type='boolean', doc='hover probe readout'),
-    pick=dict(type='boolean', doc='readout of the last click, bottom left (picking itself stays on)'),
+    pick=dict(type='boolean', doc='readout of the last click, bottom left, while probe is off (picking itself stays on)'),
     edl_strength=dict(type='number', min=0, max=100, doc='eye-dome lighting strength (default 1)'),
 )
 

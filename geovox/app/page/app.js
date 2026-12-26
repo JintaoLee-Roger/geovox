@@ -124,7 +124,7 @@ function render() {
   if (shown === state.pane) return;
   embed?.destroy();
   shown = state.pane;
-  embed = shown ? embedViewer($('#mount'), undefined, { pane: shown }) : null;
+  embed = shown ? embedViewer($('#mount'), undefined, { pane: shown, activate: false }) : null;
 }
 
 function renderLoading() {

@@ -42,7 +42,7 @@ The person may have a scene open and be looking at something. Join it; do not st
 
 In the script or notebook that made the viewer, `viewer.dataset()` and `viewer.page()` do the same without a token.
 Nothing open? Start one, open it in your browser and use it like a person: turn, click, read, draw your own conclusions.
-All controls in Settings have names; if Ctrl+drag does not reach the page, set the slice number there or use `update_page`.
+All controls in Settings have names; if Ctrl+drag (⌘+drag on a Mac) does not reach the page, set the slice number there or use `update_page`.
 When you start a viewer yourself, set the token first (`Viewer(control_token=...)` or the variable), so that you can join
 it later, and tell the person the address.
 
@@ -154,8 +154,10 @@ cells use `await v.dataset().update_scene(...)` (top-level `await`); `v.stop()` 
 
 ## Details that are easy to miss
 
-- **Clicks**: a short left click on a slice/object calls `on_pick`. Shift+drag pans and
-  Ctrl+drag moves slices, so use **Alt** (or Meta) as the modifier for "add another prompt".
+- **Clicks**: a short left click on a slice/object calls `on_pick`, with the keys held. Ctrl+drag
+  (⌘+drag on a Mac) moves slices and Space+drag pans, so use **Shift** or **Alt** as the modifier
+  for "add another prompt". A view inside another page (Jupyter, `embedViewer`) takes the pointer
+  once clicked: that first click picks nothing (`embedViewer(..., {activate: false})`: at once).
   `event.hit`: `kind` ('slice' | 'points' | 'lines' | 'mesh'), `id`, `index` ([x, y, z], fractional),
   `coordinate`; slices add `axis`, `sample` (integer [x, y, z]), `values`; points add `point`, `value`; meshes add `face`, and `value` if they have `face_values`; lines add `point` (nearest vertex, counted over all lines in order),
   `value`, `attributes`.

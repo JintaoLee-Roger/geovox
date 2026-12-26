@@ -41,7 +41,6 @@
     #help .muted + .muted { margin-top: 8px; }
     #help .muted + .muted ~ .muted { margin-top: 0; }
     .axis-name { flex-basis: 60px; overflow: hidden; text-overflow: ellipsis; }
-    .lbl.sel { color: #d97706; font-weight: 700; }
     .drag { cursor: ew-resize; text-decoration: underline dotted; user-select: none; }
     input[type=number] { width: 76px; min-width: 0; }
     input[type=range], select { flex: 1; min-width: 0; }
@@ -50,7 +49,7 @@
     #notice { bottom: 12px; }
     #readout { top: auto; bottom: 12px; pointer-events: none; font-variant-numeric: tabular-nums; }
     #notice:not([hidden]) + #readout { bottom: 48px; }
-    #readout:empty, #readout span:empty { display: none; }
+    #readout:empty { display: none; }
     #colorbar { position: absolute; right: 24px; pointer-events: none; }
     .pane-overlay:not(.swipe-right) #colorbar { display: none; }  /* grid view: no colorbar */
     body:has(#panel:not([hidden])) #colorbar { right: calc(min(292px, 100% - 24px) + 36px); }
@@ -64,7 +63,18 @@
     #credit a { color: inherit; font-weight: 600; text-decoration: none; pointer-events: auto; }
     #credit a:hover { text-decoration: underline; }
     #credit:not([hidden]) ~ #loading { bottom: 32px; }
-    #readout span + span:not(:empty) { margin-left: 6px; }
+    /* slices follow a plain drag: said on the view, with a way out */
+    #drag-badge { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 2;
+                  border: 1px solid #d97706; background: #fff7ed; color: #9a3412; border-radius: 999px;
+                  padding: 4px 6px 4px 12px; font-size: 12px; display: flex; gap: 8px; align-items: center; }
+    #drag-badge[hidden] { display: none; }
+    #drag-badge button { border: 0; background: #fed7aa; color: inherit; border-radius: 999px; padding: 2px 8px; font: inherit; cursor: pointer; }
+    /* an embedded page before a click: the page scrolls over it; a frame says it took the pointer */
+    #activate { position: absolute; inset: 0; pointer-events: none; display: grid; place-items: center; z-index: 1; }
+    #activate span { background: rgba(32, 39, 45, 0.78); color: #fff; border-radius: 999px; padding: 6px 14px;
+                     font-size: 13px; opacity: 0; transition: opacity 0.2s; }
+    #activate.hint span { opacity: 1; }
+    #activate.on { box-shadow: inset 0 0 0 2px var(--accent); }
     /* swipe view: the pane shows only its left or right part, so its boxes go to that side */
     .swipe-left #panel { left: 12px; right: auto; }
     .swipe-left #loading { left: 12px; right: auto; bottom: 48px; }
@@ -89,10 +99,12 @@
     <div id="panel-content"></div>
   </aside>
   <div id="notice" role="status">Connecting…</div>
+  <div id="drag-badge" role="status" hidden>Slice drag on <button id="drag-off" type="button">Turn off</button></div>
+  <div id="activate" hidden><span>Click to interact</span></div>
   <canvas id="colorbar" aria-label="Colorbar" hidden></canvas>
   <div id="credit" hidden>Powered by <a href="https://github.com/JintaoLee-Roger/geovox" target="_blank" rel="noopener" title="geovox — 3D viewer by Jintao Li">geovox</a></div>
   <div id="loading" role="status" hidden></div>
-  <div id="readout" hidden><span id="probe-readout"></span><span id="selection"></span></div>
+  <div id="readout" hidden></div>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

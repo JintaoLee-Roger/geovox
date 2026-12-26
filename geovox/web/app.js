@@ -1,5 +1,5 @@
 import { Connection, fetchPieces, parseFrame, pieces } from './protocol.js';
-import { GeovoxViewer } from './viewer.js';
+import { GeovoxViewer, SLICE_KEY } from './viewer.js';
 import { SceneState } from './scene.js';
 import { geometryProgress } from './geometry.js';
 import { colorbarItem, itemKey, drawColorbar } from './colorbar.js';
@@ -43,6 +43,9 @@ const sections = params.get('sections') === null ? null : new Set(params.get('se
 let volumeUsed = Boolean(sections?.has('volume'));  // its settings appear once it has been switched on
 const keyboard = params.get('keyboard') !== '0';
 const rendering = Boolean(params.get('render'));  // headless render_scene page
+// A page inside another page (Jupyter, embedViewer, an exported file in an iframe) takes the
+// pointer once clicked, so that the page around scrolls over it; ?activate=0: at once.
+const clickToActivate = !rendering && !inComparison && window.parent !== window && params.get('activate') !== '0';
 const storeKey = `geovox:view:${location.pathname}:${pane}`;
 
 function postEmbed(message) {
@@ -317,20 +320,22 @@ function exportReady(m) {
 
 window.addEventListener('keydown', (event) => {
   if (!keyboard || event.target.closest?.('input, select, textarea, [contenteditable]')) return;
-  const save = (event.key === 's' && !event.ctrlKey && !event.metaKey && !event.altKey)
-    || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's');
-  if (save) {
+  // Ctrl/⌘+S stays the browser's (and a host's own saving)
+  if (event.key === 's' && !event.ctrlKey && !event.metaKey && !event.altKey && viewer?.active !== false) {
     event.preventDefault();
     saveImage('png');
   }
 });
 
 $('#settings-toggle').addEventListener('click', () => setPanelOpen(true, { focus: true }));
+$('#drag-off').addEventListener('click', () => runUpdate({ interaction: { drag_mode: false } }));
 $('#settings-close').addEventListener('click', () => setPanelOpen(false, { focus: true, announce: true }));
 window.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !$('#panel').hidden) {
     event.preventDefault();
     setPanelOpen(false, { focus: true, announce: true });
+  } else if (event.key === 'Escape' && clickToActivate && viewer?.active) {
+    viewer.setActive(false);
   }
 });
 
@@ -420,6 +425,9 @@ function buildPanel() {
         el('span', { className: 'muted' }, `/ ${max}`)));
     });
     sec.append(el('label', { className: 'row' },
+      el('input', { type: 'checkbox', id: 'drag-mode', onchange: (e) => runUpdate({ interaction: { drag_mode: e.target.checked } }) }),
+      `Move slices with a plain drag (else ${SLICE_KEY.label} + drag)`));
+    sec.append(el('label', { className: 'row' },
       el('input', { type: 'checkbox', id: 'lines', onchange: (e) => runUpdate({ interaction: { intersection_lines: e.target.checked } }) }),
       'Intersection lines'));
     if (!init.stops) sec.append(el('label', { className: 'row' },
@@ -433,7 +441,6 @@ function buildPanel() {
     sec.append(el('label', { className: 'row' },
       el('input', { type: 'checkbox', id: 'pick', onchange: (e) => runUpdate({ interaction: { pick: e.target.checked } }) }),
       'Show the clicked position'));
-    sec.append(el('div', { className: 'row muted', id: 'mode' }));
     panel.append(section('slices', 'Slices', sec));
   }
   if (shown('geometry') && scene.objects.size) panel.append(section('geometry', 'Geometry', el('div', { id: 'geometry-panel' })));
@@ -550,8 +557,8 @@ function buildPanel() {
   }
   if (shown('shortcuts') && keyboard) {
     help.push(el('div', { className: 'muted' },
-      !volume ? 'Left drag: rotate · Right / middle / Shift+left drag: pan · Wheel: zoom · Space: reset view · z/Z: stretch z · f/F: field of view · s: save PNG'
-        : 'Left drag: rotate · Right / middle / Shift+left drag: pan · Wheel: zoom · Ctrl+left drag: move slice · d: toggle slice drag · Space: reset view · ←/→: select axis · ↑/↓, PgUp/PgDn: move slice · z/Z: stretch z · f/F: field of view · s: save PNG'));
+      'Left drag: rotate · Right / middle drag, Space + drag: pan · Wheel: zoom'
+        + (volume ? ` · ${SLICE_KEY.label} + drag: move slice` : '') + ' · r: reset view · z/Z: stretch z · s: save PNG'));
   }
   if (shown('details')) {
     help.push(
@@ -761,35 +768,54 @@ function runUpdate(patch) {
 }
 
 function updateMode() {
-  const lbls = document.querySelectorAll('#slices .axis-name');
-  lbls.forEach((label, slot) => label.classList.toggle('sel', slot === viewer.selectedSlice));
-  const mode = $('#mode');
-  if (mode) mode.textContent = viewer.dragMode ? 'Slice drag on without Ctrl (d to turn off)' : '';
+  const box = $('#drag-mode');
+  if (box) box.checked = viewer.dragMode;
+  $('#drag-badge').hidden = !viewer.dragMode || rendering;
+}
+
+// One readout, bottom left: the position under the pointer when "Show values under the
+// pointer" is on, else the last click when "Show the clicked position" is; the same form
+// for both: the position in coordinates (one decimal), then the values there.
+let probeText = '';
+let pickText = '';
+
+const QUALITY = { exact: '', quantized: ' (quantized)', decimated: (f) => (f ? ` (1/${f})` : ' (decimated)'),
+  lod: (f) => (f ? ` (mean, 1/${f})` : ' (mean)'), preview: ' (preview)', unavailable: ' (loading)' };
+
+function readoutText(index, values, prefix = '') {
+  const position = scene.coordinates(index).map((v, a) => `${scene.axes[a].name} ${v.toFixed(1)}`).join('  ');
+  const vals = values.map(({ name, value, quality, factor, label }) => {
+    const shown = Array.isArray(value) ? `rgba(${value.join(', ')})`
+      : value == null || Number.isNaN(value) ? '–' : label ? String(value) : fmt(value);
+    const note = typeof QUALITY[quality] === 'function' ? QUALITY[quality](factor) : QUALITY[quality] ?? '';
+    return `${name}: ${shown}${note}`;
+  }).join('  ·  ');
+  return `${prefix}${position}${vals ? `   |   ${vals}` : ''}`;
 }
 
 function onProbe(p) {
-  const box = $('#probe-readout');
-  if (!p || !viewer.probeEnabled) {
-    box.textContent = '';
-    syncReadout();
-    return;
+  probeText = p && viewer.probeEnabled ? readoutText(p.index, p.values) + (p.moving ? '  (moving)' : '') : '';
+  syncReadout();
+}
+
+function onPicked(p) {
+  if (!p) pickText = '';
+  else if (p.kind === 'slice') {
+    // the values the probe would show there
+    pickText = readoutText(p.index, Object.entries(p.values).map(([name, value]) => {
+      const layer = viewer.layers.find((l) => l.name === name);
+      return { name, value: value ?? NaN, quality: p.values_quality?.[name], label: layer?.encoding === 'label' };
+    }));
+  } else {
+    pickText = readoutText(p.index, p.value != null ? [{ name: 'value', value: p.value }] : [], `${p.id} · `);
   }
-  const vals = p.values.map((v) => {
-    const value = Array.isArray(v.value) ? `rgba(${v.value.join(', ')})`
-      : v.label && !Number.isNaN(v.value) ? String(v.value) : fmt(v.value);
-    const note = { exact: '', quantized: ' (quantized)', decimated: ` (1/${v.factor})`,
-      lod: ` (mean, 1/${v.factor})`, preview: ' (preview)', unavailable: ' (loading)' }[v.quality];
-    return `${v.name}: ${value}${note}`;
-  }).join('  ·  ');
-  const [x, y, z] = p.idx;
-  box.textContent = `x ${x}  y ${y}  z ${z}   |   ${vals}${p.moving ? '  (moving)' : ''}`;
   syncReadout();
 }
 
 function syncReadout() {
-  const picked = $('#selection');
-  picked.hidden = !viewer.showPick;
-  $('#readout').hidden = !$('#probe-readout').textContent && (picked.hidden || !picked.textContent);
+  const box = $('#readout');
+  box.textContent = viewer.probeEnabled ? probeText : viewer.showPick ? pickText : '';
+  box.hidden = !box.textContent;
 }
 
 function setStatus(text, notice = false) {
@@ -1017,12 +1043,33 @@ async function startPreviews() {
   }
 }
 
+// An embedded page: inactive until clicked (the viewer starts it), inactive again when the
+// focus leaves the page or on Esc. Hovering or scrolling over it says how to start.
+function setupActivation() {
+  const box = $('#activate');
+  box.hidden = false;
+  const coarse = matchMedia('(pointer: coarse)').matches;  // a touch screen has no hover
+  let hideTimer = null;
+  viewer.onActiveChange = (active, hint) => {
+    box.classList.toggle('on', active);
+    clearTimeout(hideTimer);
+    box.classList.toggle('hint', !active && (hint || coarse));
+    if (!active && hint) hideTimer = setTimeout(() => box.classList.remove('hint'), 1500);
+  };
+  viewer.setActive(false);
+  window.addEventListener('blur', () => viewer.setActive(false));
+  // a click on Settings or another control of the page also starts it
+  document.addEventListener('pointerdown', (ev) => {
+    if (ev.target !== viewer.canvas) viewer.setActive(true);
+  });
+}
+
 // An exported page: say how to move the slices, until one has moved.
 function showHint() {
   if (!keyboard || !viewer.sliceAxes.some((axis, slot) => viewer.meshes[slot].visible && viewer.stops[axis].length > 1)) return;
   const badge = $('#notice');
   badge.textContent = matchMedia('(pointer: coarse)').matches ? 'Settings → Slices: move the slices'
-    : 'Drag to rotate · Ctrl + drag a slice to move it (or ←/→ to select, ↑/↓ to move)';
+    : `Drag to rotate · ${SLICE_KEY.label} + drag a slice to move it`;
   badge.hidden = false;
   const hint = badge.textContent;
   const from = String(viewer.pos);
@@ -1153,12 +1200,7 @@ function build(m) {
   viewer.volume.onChange = volumeStatus;
   pieces.busy = () => viewer.sliceAxes.some((_, slot) => viewer.sliceLoading(slot));
   window.geovoxviewer = viewer; // debugging handle
-  scene = new SceneState(viewer, init, syncPanel, (p) => {
-    $('#selection').textContent = p
-      ? `${p.id} · ${p.coordinate.map((v) => (Math.abs(v) < 1e4 ? fmt(v) : String(+v.toFixed(2)))).join(', ')}` + (p.value != null ? ` · ${fmt(p.value)}` : '')
-      : '';
-    syncReadout();
-  }, (hit, modifiers) => {
+  scene = new SceneState(viewer, init, syncPanel, onPicked, (hit, modifiers) => {
     if (init.pick_events) conn.send({ type: 'pick', hit, modifiers });
     postEmbed({ type: 'geovox:embed-pick', hit, modifiers });
   });
@@ -1185,6 +1227,7 @@ function build(m) {
     const perf = $('#perf');
     if (perf) perf.textContent = performanceText;
   };
+  if (clickToActivate) setupActivation();
   checkLayerCapacity();
   buildPanel();
   $('#comparison-links').hidden = !init.comparison || inComparison || embedded;

@@ -101,6 +101,9 @@ const LIVE_INTERVAL = 1000 / 30;
 // ms that a plane dragged in full resolution keeps its last complete slice while the one of its
 // place is on the way (twice the time between two slices, within these); then the preview shows
 const STAND_IN = [200, 500];
+// the key held to move slices: ⌘ on a Mac, Ctrl elsewhere
+const MAC = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? '');
+export const SLICE_KEY = MAC ? { key: 'Meta', label: '⌘', held: (ev) => ev.metaKey } : { key: 'Control', label: 'Ctrl', held: (ev) => ev.ctrlKey };
 
 // ------------------------------------------------------------ the viewer
 export class GeovoxViewer {
@@ -127,12 +130,17 @@ export class GeovoxViewer {
     this.onPosChange = onPosChange ?? (() => {});  // any plane move (panel display)
     this.onRegionChange = onRegionChange;  // the clip box changed what is read (previews)
     this.onSliceMove = () => {};   // a plane moved by this viewer's own input (keys, drag)
-    this.onModeChange = () => {};  // drag mode / selected axis changed
-    this.displayKeys = displayKeys;  // false: d, z and f do nothing
+    this.onModeChange = () => {};  // drag mode changed
+    this.displayKeys = displayKeys;  // false: z does nothing
+    // An embedded page waits for a click before it takes the pointer (setActive): until then
+    // the wheel, drags and touch go to the page around it. onActiveChange(active, hint).
+    this.active = true;
+    this.onActiveChange = () => {};
     this.keyboard = keyboard;      // false: keys are left to the host page
     this.inputSource = 'pointer';  // 'keyboard' | 'pointer': the input being handled
     this.dragMode = this.view.drag_mode ?? false;
     this.axisScales = (init.view.axis_scales ?? [1, 1, 1]).slice();
+    this.homeScales = this.axisScales.slice();  // r goes back to them
     this.dirty = true;
     this.preview = [];                      // per layer: {array, dtype, q}
     this.lastRequest = 0;
@@ -145,8 +153,6 @@ export class GeovoxViewer {
     // flight (liveWait) toward the latest position (liveTarget)
     this.liveWait = this.sliceAxes.map(() => null);
     this.liveTarget = this.sliceAxes.map(() => null);
-    this.selectedAxis = this.view.selected_axis ?? 2;
-    this.selectedSlice = this.sliceAxes.indexOf(this.selectedAxis);
 
     const r = (this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: this.view.antialias ?? true }));
     r.setPixelRatio(window.devicePixelRatio);
@@ -933,7 +939,6 @@ export class GeovoxViewer {
       }
       m.dispose();
     }
-    if (this.selectedSlice >= slot) this._selectSlice(Math.max(0, this.sliceAxes.indexOf(this.selectedAxis)));
     this._refetchSlices();
   }
 
@@ -1615,12 +1620,6 @@ export class GeovoxViewer {
     return stops ? stops.reduce((a, b) => (Math.abs(b - index) < Math.abs(a - index) ? b : a)) : index;
   }
 
-  // the position `n` steps from where the slice is (or is moving to)
-  _step(slot, n) {
-    const axis = this.sliceAxes[slot], at = this.liveTarget[slot] ?? this.pos[slot], stops = this.stops?.[axis];
-    return stops ? stops[THREE.MathUtils.clamp(stops.indexOf(this._stop(axis, at)) + n, 0, stops.length - 1)] : at + n;
-  }
-
   // An exported page: the plane moves once its slice has arrived.
   _liveRequest(slot, index) {
     this.liveTarget[slot] = index;
@@ -1768,38 +1767,71 @@ export class GeovoxViewer {
   }
 
   // Interaction:
-  //   left drag: rotate · right / middle / Shift+left drag: pan · wheel: zoom
-  //   hold Ctrl (or toggle with d): hovered slice is highlighted, left drag moves it
-  //   Space: reset · ←/→: select axis · ↑/↓: ±1 · PgUp/PgDn: ±10 · z/Z: z scale · f/F: fov
+  //   left drag: rotate · right / middle drag, Space + left drag: pan · wheel: zoom
+  //   two fingers: pinch to zoom, move to pan
+  //   hold ⌘ (Mac) / Ctrl (or the drag mode of Settings): hovered slice is highlighted, left drag moves it
+  //   a click without moving: onSelect, with the modifiers held (Shift, Alt, ...)
+  //   r: reset camera and stretch · z/Z: stretch z
   _bindEvents() {
     const c = this.canvas;
     let drag = null;
-    let ctrl = false;
-    let last = null;  // last pointer event, to re-pick when Ctrl is pressed without moving
-    const dragActive = () => ctrl || this.dragMode;
+    let held = false;   // the slice key
+    let space = false;  // Space held: a left drag pans
+    let last = null;    // last pointer event, to re-pick when the slice key is pressed without moving
+    const touches = new Map();  // pointerId -> {x, y} of the fingers down
+    let pinch = null;           // two fingers: {dist, x, y}
+    const dragActive = () => held || this.dragMode;
     const hover = () => {
-      const hit = last && dragActive() ? this._pick(last) : null;
+      const hit = last && dragActive() && this.active ? this._pick(last) : null;
       this._setHighlight(hit ? hit.object.userData.slot : -1);
-      c.style.cursor = drag?.mode === 'slice' ? 'grabbing' : hit ? 'grab' : 'default';
+      c.style.cursor = drag?.mode === 'slice' ? 'grabbing' : drag?.mode === 'pan' ? 'grabbing'
+        : space && this.active ? 'grab' : hit ? 'grab' : 'default';
     };
+    const twoFingers = () => {
+      const [p, q] = [...touches.values()];
+      return { dist: Math.hypot(p.x - q.x, p.y - q.y), x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
+    };
+    const finish = () => {
+      if (drag?.mode === 'slice') this._scheduleSettle(drag.slot, 0, true);
+      else if (drag) this.scheduleRefine();
+      drag = null;
+    };
+    // not active yet (an embedded page): a touch is the page's, to scroll it, until a tap
+    const touchAction = () => { c.style.touchAction = this.active ? 'none' : 'pan-x pan-y pinch-zoom'; };
+    this._touchAction = touchAction;
 
     c.addEventListener('contextmenu', (e) => e.preventDefault());
     c.addEventListener('pointerdown', (ev) => {
       this.inputSource = 'pointer';
+      if (!this.active && ev.pointerType === 'touch') return;  // a tap activates (pointerup)
+      // the press that activates the page moves it as any other, but its click picks nothing
+      const activating = !this.active;
+      if (activating) this.setActive(true);
+      if (ev.pointerType === 'touch') {
+        touches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+        if (touches.size === 2) {
+          // a second finger: the one-finger drag ends, a pinch starts
+          finish();
+          pinch = twoFingers();
+          c.setPointerCapture(ev.pointerId);
+          return;
+        }
+        if (touches.size > 2) return;
+      }
       if (ev.button === 0) {
         const rect = c.getBoundingClientRect();
         if (this.axes.click(ev.clientX - rect.left, ev.clientY - rect.top)) return;
       }
       c.setPointerCapture(ev.pointerId);
-      ctrl = ev.ctrlKey;
-      const start = { x: ev.clientX, y: ev.clientY, lx: ev.clientX, ly: ev.clientY };
-      if (ev.button === 2 || ev.button === 1 || (ev.button === 0 && ev.shiftKey)) {
+      held = SLICE_KEY.held(ev);
+      const start = { x: ev.clientX, y: ev.clientY, lx: ev.clientX, ly: ev.clientY, activating };
+      if (ev.button === 2 || ev.button === 1 || (ev.button === 0 && space)) {
         drag = { mode: 'pan', ...start };
+        hover();
       } else if (ev.button === 0) {
         const hit = dragActive() ? this._pick(ev) : null;
         if (hit) {
           const { axis, slot } = hit.object.userData;
-          this._selectSlice(slot);
           // screen-space direction of "+1 index along the slice normal"
           const local = this.group.worldToLocal(hit.point.clone());
           const p1 = this.group.localToWorld(local.add(new THREE.Vector3().setComponent(axis, 1)));
@@ -1814,7 +1846,22 @@ export class GeovoxViewer {
     c.addEventListener('pointermove', (ev) => {
       this.inputSource = 'pointer';
       last = ev;
-      ctrl = ev.ctrlKey;
+      if (!this.active) {
+        if (ev.pointerType !== 'touch') this.onActiveChange(false, true);  // say how to start
+        return;
+      }
+      if (touches.has(ev.pointerId)) {
+        touches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+        if (pinch && touches.size === 2) {
+          const now = twoFingers();
+          if (now.dist > 0 && pinch.dist > 0) this.controls.zoom(pinch.dist / now.dist);
+          this.controls.pan(now.x - pinch.x, now.y - pinch.y);
+          pinch = now;
+          this.dirty = true;
+          return;
+        }
+      }
+      held = SLICE_KEY.held(ev);
       if (!drag) {
         hover();
         if (this.probeEnabled) {
@@ -1838,15 +1885,31 @@ export class GeovoxViewer {
       this.dirty = true;
     });
     const end = (ev) => {
-      if (ev.type === 'pointerup' && ev.button === 0 && drag?.mode === 'rotate'
+      if (ev.pointerType === 'touch') {
+        const tap = !this.active && ev.type === 'pointerup';
+        touches.delete(ev.pointerId);
+        if (tap) {
+          this.setActive(true);
+          return;
+        }
+        if (pinch) {
+          // one finger left of two: the gesture ends; no rotation picks up where it was
+          if (touches.size < 2) {
+            pinch = null;
+            this.scheduleRefine();
+          }
+          if (c.hasPointerCapture(ev.pointerId)) c.releasePointerCapture(ev.pointerId);
+          drag = null;
+          return;
+        }
+      }
+      if (ev.type === 'pointerup' && ev.button === 0 && drag?.mode === 'rotate' && !drag.activating
           && Math.hypot(ev.clientX - drag.x, ev.clientY - drag.y) < 4) {
         const rect = c.getBoundingClientRect();
         this.onSelect?.((ev.clientX - rect.left) / rect.width, (ev.clientY - rect.top) / rect.height,
           { alt: ev.altKey, shift: ev.shiftKey, ctrl: ev.ctrlKey, meta: ev.metaKey });
       }
-      if (drag?.mode === 'slice') this._scheduleSettle(drag.slot, 0, true);
-      else if (drag) this.scheduleRefine();
-      drag = null;
+      finish();
       if (c.hasPointerCapture(ev.pointerId)) c.releasePointerCapture(ev.pointerId);
       hover();
     };
@@ -1854,8 +1917,14 @@ export class GeovoxViewer {
     c.addEventListener('pointercancel', end);
     c.addEventListener('pointerleave', () => {
       if (!drag) this._setHighlight(-1);
+      if (!this.active) this.onActiveChange(false, false);
     });
     c.addEventListener('wheel', (ev) => {
+      if (!this.active) {
+        // the page around scrolls (and a pinch zooms it); say how to start
+        this.onActiveChange(false, true);
+        return;
+      }
       ev.preventDefault();  // also blocks Ctrl+wheel page zoom
       this.inputSource = 'pointer';
       this.controls.zoom(Math.exp(ev.deltaY * 0.001));
@@ -1864,51 +1933,57 @@ export class GeovoxViewer {
     }, { passive: false });
 
     window.addEventListener('blur', () => {
-      ctrl = false;
+      // a key released in another window (⌘-Tab) is never seen here
+      held = space = false;
       hover();
     });
     window.addEventListener('keyup', (ev) => {
-      if (ev.key === 'Control') {
-        ctrl = false;
+      if (ev.key === SLICE_KEY.key) {
+        held = false;
         if (drag?.mode !== 'slice') hover();
+      } else if (ev.key === ' ') {
+        space = false;
+        hover();
       }
     });
     window.addEventListener('keydown', (ev) => {
-      if (!this.keyboard) return;
-      if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement) return;
+      if (!this.keyboard || !this.active) return;
+      if (ev.target.closest?.('input, select, textarea, button, [contenteditable]')) return;
       this.inputSource = 'keyboard';
-      if (ev.key === 'Control') {
-        ctrl = true;
+      if (ev.key === SLICE_KEY.key) {
+        held = true;
         hover();
         return;
       }
       if (ev.ctrlKey || ev.altKey || ev.metaKey) return;  // keep browser shortcuts
-      if (!this.displayKeys && 'dzZfF'.includes(ev.key)) return;
-      const a = this.selectedSlice;
-      const n = this.meshes.length;
-      const steps = { ArrowUp: 1, ArrowDown: -1, PageUp: 10, PageDown: -10 };
-      if (!n && (ev.key in steps || ev.key === 'd' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')) return;  // no slices
-      if (ev.key in steps) this.setPos(a, this._step(a, steps[ev.key]), 120, true, true);
-      else if (ev.key === 'ArrowLeft') this._selectSlice((a + n - 1) % n);
-      else if (ev.key === 'ArrowRight') this._selectSlice((a + 1) % n);
-      else if (ev.key === ' ') this.resetView();
-      else if (ev.key === 'd') {
-        this.dragMode = !this.dragMode;
-        hover();
-        this.onModeChange();
-      } else if (ev.key === 'z' || ev.key === 'Z') {
+      if (ev.key === ' ') {
+        ev.preventDefault();  // no page scroll
+        if (!space) {
+          space = true;
+          hover();
+        }
+        return;
+      }
+      if (!this.displayKeys && (ev.key === 'z' || ev.key === 'Z')) return;
+      if (ev.key === 'r') this.resetView();
+      else if (ev.key === 'z' || ev.key === 'Z') {
         // stretch |z| by 0.2, keeping its sign (negative: the axis points the other way)
         const s = this.axisScales.slice();
         s[2] = Math.sign(s[2]) * Math.max(0.2, Math.abs(s[2]) + (ev.key === 'z' ? 0.2 : -0.2));
         this.setAxisScales(s);
-      } else if (ev.key === 'f' || ev.key === 'F') {
-        this.controls.fov = THREE.MathUtils.clamp(this.controls.fov + (ev.key === 'f' ? 5 : -5), 5, 120);
-        this.controls.update();
-        this.scheduleRefine();
       } else return;
       ev.preventDefault();
       this.dirty = true;
     });
+  }
+
+  // An embedded page: active once clicked, until it loses the focus or Esc.
+  setActive(active) {
+    if (this.active === active) return;
+    this.active = active;
+    this._touchAction?.();
+    if (!active) this._setHighlight(-1);
+    this.onActiveChange(active, false);
   }
 
   _setHighlight(slot) {
@@ -1923,18 +1998,9 @@ export class GeovoxViewer {
     if (changed) this.dirty = true;
   }
 
-  _selectAxis(axis) {
-    this._selectSlice(this.sliceAxes.indexOf(axis));
-  }
-
-  _selectSlice(slot) {
-    this.selectedSlice = slot;
-    this.selectedAxis = this.sliceAxes[slot];
-    this.onModeChange();
-  }
-
-  // back to the first camera (Space)
+  // back to the first camera and stretch (r); the slices stay where they are
   resetView() {
+    if (String(this.axisScales) !== String(this.homeScales)) this.setAxisScales(this.homeScales, false);
     this.controls.reset();
     this.scheduleRefine();
     this.dirty = true;
@@ -1994,6 +2060,9 @@ export class GeovoxViewer {
       return { name: layer.name, value: decodeValue(pv.array, (q[0] * p1 + q[1]) * p2 + q[2], pv.q, pv.dtype),
         quality: 'preview', label };
     });
-    return { axis, id: this.sliceIds[slot], idx, values, moving: this._standing(slot) };
+    // where the pointer is, not rounded: the readout shows it with one decimal
+    const index = [l.x, l.y, l.z].map((v, a) => THREE.MathUtils.clamp(v, 0, this.shape[a] - 1));
+    index[axis] = this.pos[slot];
+    return { axis, id: this.sliceIds[slot], idx, index, values, moving: this._standing(slot) };
   }
 }

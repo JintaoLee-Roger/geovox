@@ -36,10 +36,12 @@
  *
  * Options: pane; controls (false hides Settings); sections (Settings sections to show:
  * layers, slices, geometry, view, clip, volume, colorbar, axes, export, shortcuts, details); keyboard (false leaves
- * all keys to the host page); credit (false removes the "Powered by geovox" link).
+ * all keys to the host page); credit (false removes the "Powered by geovox" link); activate
+(default true: the view takes the wheel, drags and keys once clicked, so that the page scrolls
+over it; false: at once, for a page that is mostly this view).
  */
 export function embedViewer(container, url = new URL('.', import.meta.url),
-  { pane = 'main', controls = true, sections = null, keyboard = true, credit = true } = {}) {
+  { pane = 'main', controls = true, sections = null, keyboard = true, credit = true, activate = true } = {}) {
   const base = new URL(url, location.href);
   // Treat an explicit /viewer URL as a directory when resolving embed.html.
   if (!base.pathname.endsWith('/')) base.pathname += '/';
@@ -50,6 +52,7 @@ export function embedViewer(container, url = new URL('.', import.meta.url),
   if (sections) src.searchParams.set('sections', [...sections].join(','));
   if (!keyboard) src.searchParams.set('keyboard', '0');
   if (!credit) src.searchParams.set('credit', '0');
+  if (!activate) src.searchParams.set('activate', '0');
   const newFrame = () => {
     const frame = document.createElement('iframe');
     frame.title = 'geovox viewer';

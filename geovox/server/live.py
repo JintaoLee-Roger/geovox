@@ -197,7 +197,7 @@ def current_scene(viewer):
     state = dict(
         camera=dict(camera, fov=view['fov'], axis_scales=view['axis_scales']),
         interaction=dict(probe=view['show_probe'], pick=view['show_pick'], **{k: view[k] for k in (
-            'intersection_lines', 'line_color', 'line_width', 'drag_mode', 'full_res_drag', 'selected_axis')}),
+            'intersection_lines', 'line_color', 'line_width', 'drag_mode', 'full_res_drag')}),
         axes=view['axes'], clip=view['clip'], **({'volume': view['volume']} if view['volume'] else {}),
         slices=[dict(id=i, axis=a, index=int(p), visible=view['slice_visible'][a] and i not in v.hidden_slices)
                 for i, a, p in zip(v.slice_ids, v.slice_axes, v.pos)],

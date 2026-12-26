@@ -229,7 +229,7 @@ In a notebook, `geovox.display(seismic)` shows the viewer in the cell.
 ssh -L 8090:127.0.0.1:8090 user@server     # then open http://127.0.0.1:8090 locally
 ```
 
-In the page: drag to rotate, wheel to zoom, Ctrl+drag to move a slice, `s` to save a PNG;
+In the page: drag to rotate, wheel to zoom, Space+drag to pan, Ctrl+drag (⌘+drag on a Mac) to move a slice, `s` to save a PNG;
 **Settings → Save** saves a PDF.
 
 ## Work with an AI agent
@@ -290,7 +290,7 @@ If you use geovox in your research, please cite:
   author  = {Li, Jintao},
   title   = {geovox: Interactive browser-based visualization of large geoscience volumes},
   year    = {2026},
-  version = {0.0.2},
+  version = {0.0.3},
   url     = {https://github.com/JintaoLee-Roger/geovox}
 }
 ```

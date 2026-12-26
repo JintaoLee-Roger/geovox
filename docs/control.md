@@ -48,7 +48,7 @@ v.show()
 ```
 
 - **By hand, in the page**: drag to turn, wheel to zoom, click to read a position. **Settings** holds everything else,
-  with named controls. If your browser tool does not pass on Ctrl for Ctrl+drag, type the slice number there.
+  with named controls. If your browser tool does not pass on the key of Ctrl+drag (⌘+drag on a Mac), type the slice number there.
 - **By code, in the same page**: `update_page(slices=[...])` to go to a slice, `capture` for an image, `sample` and `stats`
   for numbers. Usually faster for going through many slices.
 
@@ -112,7 +112,7 @@ v.add_mask("fault_a.npy", name="fault", clim=(0, 1), value_range=(0, 1), alpha=0
 v.show()
 ```
 
-Open `http://127.0.0.1:8090`, turn the scene, and move a slice with Ctrl+drag.
+Open `http://127.0.0.1:8090`, turn the scene, and move a slice with Ctrl+drag (⌘+drag on a Mac).
 
 **2. Find the page and see what its user sees.** In another terminal with the same token:
 
@@ -251,7 +251,7 @@ The state (`get_state`) and the patch share one shape; a patch holds only what c
   "pending": {"slices": 0, "objects": 0, "data": 0, "total": 0},                      # read-only
   "camera": {"center": [x, y, z], "azimuth": -50, "elevation": 30, "distance": 900,   # None in a patch: fit the scene into the window
              "axis_scales": [1, 1, 1], ...},
-  "interaction": {"selected_axis": 2, "drag_mode": False, "intersection_lines": True, "probe": False, "pick": True, ...},
+  "interaction": {"drag_mode": False, "intersection_lines": True, "probe": False, "pick": True, ...},
   "axes": {"visible": False, "labels": "coordinate", "ticks": True, "badges": False, "grid": True, ...},
   "slices": [{"id": "slice-2", "axis": 2, "index": 90, "visible": True}, ...],
   "layers": [{"name": "amplitude", "cmap": "gray", "clim": [-1, 1], "alpha": 1,

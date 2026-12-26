@@ -43,7 +43,10 @@ except (ImportError, AttributeError, OSError):
 root = tkinter.Tk()
 root.withdraw()
 root.attributes('-topmost', True)
-path = filedialog.askopenfilename(parent=root, initialdir=sys.argv[1], title=sys.argv[2], filetypes=[
+# On macOS a parent turns the dialog into a sheet of that window: the withdrawn root sits at the
+# bottom left of the screen, so the sheet would hang below the screen's edge. Without it, a free panel.
+parent = {} if sys.platform == 'darwin' else {'parent': root}
+path = filedialog.askopenfilename(**parent, initialdir=sys.argv[1], title=sys.argv[2], filetypes=[
     ('Volumes (in a .zarr, .slmdb, ... folder: its .json)',
      ('*.npy', '*.bin', '*.dat', '*.raw', '*.sgy', '*.segy', '*.SGY', '*.SEGY',
       'zarr.json', '.zarray', 'manifest.json', 'seisvol.json')), ('All files', '*')])
@@ -291,6 +294,8 @@ class App(Viewer):
         in_zarr = _zarr_node(folder) is not None
         folders, volumes = [], []
         for item in items:
+            if item.name.startswith('._'):  # macOS metadata beside each file on FAT/exFAT/SMB disks
+                continue
             if item.is_dir() and item.name.lower().endswith(seisvol_layer.SUFFIXES):
                 try:
                     (folders if seisvol_layer.is_container(item.path) else volumes).append(item.name)
