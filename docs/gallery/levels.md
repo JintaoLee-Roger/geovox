@@ -1,8 +1,8 @@
 # Large volumes with a coarser copy
 
-| Format | Coarser copy (LOD) | Size | Where |
-| --- | --- | --- | --- |
-| **Zarr**, compressed in chunks | **Yes**, every 4th sample | 3842 × 6429 × 1626 samples, 40 billion | hard disk |
+| Format | Coarser copy (LOD) | Size | Opened as | Where |
+| --- | --- | --- | --- | --- |
+| **Zarr**, compressed in chunks | **Yes**, every 4th sample | 3842 × 6429 × 1626 samples, 40 billion | read from the disk chunk by chunk, not loaded into memory | hard disk |
 
 The larger a volume, the more blurred is its preview, the picture you see until the samples have been read. Some formats keep a coarser copy of the volume beside the samples (levels of detail), and geovox uses it by itself. Then the blurred picture is only there while you drag.
 

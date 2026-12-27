@@ -1,10 +1,10 @@
 # Slices that take long to read
 
-| Format | Coarser copy (LOD) | Size | Where |
-| --- | --- | --- | --- |
-| **SEG-Y** | **No** | 3366 × 12799 × 2500 samples, 259 GB | USB hard disk |
+| Format | Coarser copy (LOD) | Size | Opened as | Where |
+| --- | --- | --- | --- | --- |
+| **SEG-Y** | **No** | 3366 × 12799 × 2500 samples, 259 GB | **memory map**, not loaded into memory | USB hard disk |
 
-The file is opened as it is: not converted, not loaded into memory. The video shows a box of it, 950 × 3500 × 1101 samples. The three directions of such a file are not equally quick. This is how long the slices in the video took to read:
+The file is opened as it is, without converting it. The video shows a box of it, 950 × 3500 × 1101 samples. The three directions of such a file are not equally quick. This is how long the slices in the video took to read:
 
 | Slice in the video | Samples | Time to read it |
 | --- | --- | --- |
