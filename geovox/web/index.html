@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>geovox</title>
+  <style>
+    :root { --surface: #fff; --ink: #20272d; --muted: #58636e; --border: #dce2e7; --accent: #285d82; }
+    html, body { margin: 0; height: 100%; overflow: hidden; font: 13px/1.4 system-ui, sans-serif; color: var(--ink); }
+    #canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+    [hidden] { display: none !important; }
+    button, input, select { font: inherit; }
+    button, summary { cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #settings-toggle, #comparison-links { position: absolute; top: 12px; z-index: 1; }
+    #settings-toggle { right: 12px; }
+    #comparison-links { left: 12px; display: flex; gap: 6px; }
+    .button { min-height: 32px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 5px;
+              background: var(--surface); color: var(--ink); font: inherit; text-decoration: none; }
+    .button:hover { background: #f0f4f7; }
+    #panel { position: absolute; top: 12px; right: 12px; display: flex; flex-direction: column;
+             width: min(292px, calc(100% - 24px)); max-height: calc(100% - 24px);
+             background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+             box-shadow: 0 4px 18px #1e29331a; z-index: 2; }
+    #panel-header { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+                    border-bottom: 1px solid var(--border); padding: 6px 10px; }
+    #panel-header h1 { margin: 0; font-size: 14px; }
+    .pane-overlay #panel { top: 44px; max-height: calc(100% - 56px); }
+    #panel-content { overflow: auto; overscroll-behavior: contain; }
+    .section + .section { border-top: 1px solid var(--border); }
+    .section > summary { padding: 9px 12px; font-weight: 600; }
+    .section > summary:hover { background: #f5f7f8; }
+    .section-content { padding: 0 12px 10px; }
+    .muted { color: var(--muted); }
+    .head { font-weight: 600; overflow-wrap: anywhere; }
+    .row { display: flex; align-items: center; gap: 7px; margin: 5px 0; min-height: 23px; }
+    .layer + .layer { border-top: 1px solid var(--border); margin-top: 9px; padding-top: 8px; }
+    .sub { padding-left: 20px; }
+    .lbl { flex: 0 0 38px; color: var(--muted); }
+    #colorbar-panel .lbl, .sub .lbl { flex-basis: 54px; }
+    #help .muted + .muted { margin-top: 8px; }
+    #help .muted + .muted ~ .muted { margin-top: 0; }
+    .axis-name { flex-basis: 60px; overflow: hidden; text-overflow: ellipsis; }
+    .drag { cursor: ew-resize; text-decoration: underline dotted; user-select: none; }
+    input[type=number] { width: 76px; min-width: 0; }
+    input[type=range], select { flex: 1; min-width: 0; }
+    #notice, #readout { position: absolute; left: 12px; max-width: calc(100% - 24px); border-radius: 5px;
+                        border: 1px solid var(--border); background: var(--surface); padding: 5px 8px; }
+    #notice { bottom: 12px; }
+    #readout { top: auto; bottom: 12px; pointer-events: none; font-variant-numeric: tabular-nums; }
+    #notice:not([hidden]) + #readout { bottom: 48px; }
+    #readout:empty { display: none; }
+    #colorbar { position: absolute; right: 24px; pointer-events: none; }
+    .pane-overlay:not(.swipe-right) #colorbar { display: none; }  /* grid view: no colorbar */
+    body:has(#panel:not([hidden])) #colorbar { right: calc(min(292px, 100% - 24px) + 36px); }
+    /* narrow window: beside the open panel the colorbar would cover the scene */
+    @media (max-width: 1100px) { body:has(#panel:not([hidden])) #colorbar { display: none; } }
+    #loading { position: absolute; right: 12px; bottom: 12px; max-width: calc(100% - 24px); border-radius: 5px;
+               border: 1px solid var(--border); background: var(--surface); padding: 5px 8px;
+               pointer-events: none; font-variant-numeric: tabular-nums; color: var(--muted); }
+    #loading progress { width: 120px; height: 8px; vertical-align: middle; margin-left: 6px; }
+    #credit { position: absolute; right: 12px; bottom: 8px; font-size: 11px; color: #7d8790; pointer-events: none; }
+    #credit a { color: inherit; font-weight: 600; text-decoration: none; pointer-events: auto; }
+    #credit a:hover { text-decoration: underline; }
+    #credit:not([hidden]) ~ #loading { bottom: 32px; }
+    /* slices follow a plain drag: said on the view, with a way out */
+    #drag-badge { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 2;
+                  border: 1px solid #d97706; background: #fff7ed; color: #9a3412; border-radius: 999px;
+                  padding: 4px 6px 4px 12px; font-size: 12px; display: flex; gap: 8px; align-items: center; }
+    #drag-badge[hidden] { display: none; }
+    #drag-badge button { border: 0; background: #fed7aa; color: inherit; border-radius: 999px; padding: 2px 8px; font: inherit; cursor: pointer; }
+    /* an embedded page before a click: the page scrolls over it; a frame says it took the pointer */
+    #activate { position: absolute; inset: 0; pointer-events: none; display: grid; place-items: center; z-index: 1; }
+    #activate span { background: rgba(32, 39, 45, 0.78); color: #fff; border-radius: 999px; padding: 6px 14px;
+                     font-size: 13px; opacity: 0; transition: opacity 0.2s; }
+    #activate.hint span { opacity: 1; }
+    #activate.on { box-shadow: inset 0 0 0 2px var(--accent); }
+    /* swipe view: the pane shows only its left or right part, so its boxes go to that side */
+    .swipe-left #panel { left: 12px; right: auto; }
+    .swipe-left #loading { left: 12px; right: auto; bottom: 48px; }
+    .swipe-right :is(#notice, #readout) { left: auto; right: 12px; }
+    .swipe-right #loading { bottom: 48px; }
+    @media (pointer: coarse) {
+      .button, .section > summary { min-height: 44px; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <nav id="comparison-links" aria-label="Comparison views" hidden>
+    <a class="button" href="./compare.html?mode=grid">Compare views</a>
+  </nav>
+  <button id="settings-toggle" class="button" type="button" aria-controls="panel" aria-expanded="false" hidden>Settings</button>
+  <aside id="panel" aria-labelledby="panel-title" hidden>
+    <header id="panel-header">
+      <h1 id="panel-title">Settings</h1>
+      <button id="settings-close" class="button" type="button" aria-label="Close settings">Close</button>
+    </header>
+    <div id="panel-content"></div>
+  </aside>
+  <div id="notice" role="status">Connecting…</div>
+  <div id="drag-badge" role="status" hidden>Slice drag on <button id="drag-off" type="button">Turn off</button></div>
+  <div id="activate" hidden><span>Click to interact</span></div>
+  <canvas id="colorbar" aria-label="Colorbar" hidden></canvas>
+  <div id="credit" hidden>Powered by <a href="https://github.com/JintaoLee-Roger/geovox" target="_blank" rel="noopener" title="geovox — 3D viewer by Jintao Li">geovox</a></div>
+  <div id="loading" role="status" hidden></div>
+  <div id="readout" hidden></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
