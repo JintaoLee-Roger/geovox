@@ -19,4 +19,4 @@ v.add_mask(rgt, "RGT", cmap="jet", alpha=0.35, excpt=None, interp="linear",
 v.show()
 ```
 
-With `alpha=0` only the lines are left.
+With `alpha=0` only the lines are left. For many lines, each in a color of its own: [Following horizons across faults](horizons-across-faults.md).
