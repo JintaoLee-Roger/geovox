@@ -414,12 +414,19 @@ def pyvista(volumes, meshes):
         # 2. grid.slice: for regular grids it is fastest without generate_triangles
         def cut(axis, at):
             return grid.slice(normal='zyx'[axis], origin=origin(axis, at))
-        p = plotter()
-        actors = [p.add_mesh(cut(axis, shape[axis] // 2), **look) for axis in range(3)]
 
-        def replace(axis, at):
-            actors[axis].mapper.dataset = cut(axis, at)
-        measure('pyvista', p, replace)
+        # 3. grid.slice_index: quicker to take out, slower until the picture is finished
+        def pick(axis, at):
+            return grid.slice_index(**{'kji'[axis]: at})
+        for tool, take in (('pyvista', cut), ('pyvista (slice_index)', pick)):
+            p = plotter()
+            actors = [p.add_mesh(take(axis, shape[axis] // 2), **look) for axis in range(3)]
+
+            def replace(axis, at):
+                actors[axis].mapper.dataset = take(axis, at)
+            measure(tool, p, replace)
+            for axis, kind in enumerate(('inline', 'crossline', 'time')):
+                report(f'{tool}, without drawing', f'{kind} {name}', timed(places(shape[axis]), lambda at: take(axis, at)))
 
 
 if __name__ == '__main__':

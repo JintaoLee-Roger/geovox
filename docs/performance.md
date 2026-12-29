@@ -63,6 +63,9 @@ From moving the slice to the finished picture, in milliseconds. Data in memory, 
 - **PyVista is measured with its faster settings.** The slice widget (`add_mesh_slice`) has `generate_triangles=True`, without which it
   is much slower. `grid.slice` is left at its default, which is the fast one for regular grids. Both cut the volume as a mesh. That is more general
   than a slice along the samples needs; if you use PyVista for this, take one of the two VTK ways.
+- **Why not `grid.slice_index`?** It takes a slice out of the volume much faster than `grid.slice`: 0.2 to 6 ms instead of 8 to 22 for
+  0.8 GB. But shown with `add_mesh`, the finished picture takes a quarter to a half longer, so the table has `grid.slice`. The script measures both.
+  Its result is an image. To gain from its speed, show the samples as a texture, as in the column *VTK, textures*.
 
 ## Turning the scene
 
