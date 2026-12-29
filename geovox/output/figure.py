@@ -20,6 +20,7 @@ import numpy as np
 from .. import colormaps
 
 INK = '#2b2f33'
+LIGHT_INK = '#e6e9ef'  # on a dark background, as the page's own colorbar
 
 
 def _font_px(width, height):
@@ -42,7 +43,7 @@ def colorbar_png(cmap, clim, *, label=None, orientation='horizontal', length=600
     from matplotlib.cm import ScalarMappable
     from matplotlib.colors import BoundaryNorm, ListedColormap, LogNorm, Normalize
     from matplotlib.figure import Figure
-    from matplotlib.ticker import LogLocator, MaxNLocator
+    from matplotlib.ticker import LogLocator, MaxNLocator, ScalarFormatter
 
     table = cmap if isinstance(cmap, np.ndarray) and cmap.shape == (256, 4) else colormaps.lut(cmap)
     lo, hi = map(float, clim)
@@ -84,7 +85,11 @@ def colorbar_png(cmap, clim, *, label=None, orientation='horizontal', length=600
             bar.set_ticks(values, labels=[f'{v:g}'.replace('e+0', 'e').replace('e-0', 'e-').replace('-', '\u2212') for v in values])
         else:
             bar.locator = MaxNLocator(nbins=count)
+            bar.formatter = ScalarFormatter(useMathText=True, useOffset=False)
+            bar.formatter.set_powerlimits((-4, 5))  # beyond: 1.5 and a common x10^k, as in the page
             bar.update_ticks()
+            axis = cax.xaxis if horizontal else cax.yaxis
+            axis.get_offset_text().set(fontsize=pt, color=color)
         bar.ax.minorticks_off()
     bar.outline.set_edgecolor(color)
     bar.outline.set_linewidth(line)
@@ -103,13 +108,13 @@ def colorbar_png(cmap, clim, *, label=None, orientation='horizontal', length=600
     return out.getvalue()
 
 
-def with_colorbars(image, bars, *, position='right', background=None, format='png'):
+def with_colorbars(image, bars, *, position='right', background=None, format='png', color=INK):
     """Add colorbars to an image (PNG/JPEG bytes); returns bytes in ``format``.
 
     bars: [(cmap_or_lut, clim, label), ...], a fourth item gives the classes and a fifth the norm of
     ``colorbar_png``. Sizes follow the image: font ~2% of its smaller side; bottom bars ~40% of the width each (less when several share the
     row); right bars ~60% of the height. background: None keeps a transparent image
-    transparent and fills an opaque one with its corner color.
+    transparent and fills an opaque one with its corner color. color: of text and lines.
     """
     from PIL import Image
 
@@ -126,7 +131,7 @@ def with_colorbars(image, bars, *, position='right', background=None, format='pn
     else:
         raise ValueError("position must be 'bottom' or 'right'")
     images = [Image.open(io.BytesIO(colorbar_png(cmap, clim, label=label, orientation=orientation,
-                                                 length=round(length), font_px=font,
+                                                 length=round(length), font_px=font, color=color,
                                                  **dict(zip(('classes', 'norm'), more))))).convert('RGBA')
               for cmap, clim, label, *more in bars]
     if background is None:

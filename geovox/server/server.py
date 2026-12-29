@@ -192,6 +192,9 @@ class Server:
             path = hub.base_path + ('/app/' if hub._host_dir is not None else '/' if hub.base_path else '')
             if not self.quiet:
                 print(f'geovox serving on http://{hub.host}:{hub.port}{path}', flush=True)
+                if hub.host in ('127.0.0.1', 'localhost'):   # always: whether this is a server cannot be known for sure
+                    print('  On a server? Run this on your own computer, then open the address there:  '
+                          f'ssh -L {hub.port}:127.0.0.1:{hub.port} user@server', flush=True)
             port = hub.port
             _SERVING[port] = self
             self.listening.set()
@@ -524,7 +527,7 @@ class Server:
             return frame(header, arrays, compress=v.compression == 'auto' and not link.fast)
 
         tasks = {asyncio.create_task(page._run_outbox(link.send))}
-        feeds = {}  # slot -> SliceFeed
+        feeds = page.feeds
 
         def spawn(task):
             if task is not None:

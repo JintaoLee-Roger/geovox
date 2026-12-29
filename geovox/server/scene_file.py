@@ -81,7 +81,7 @@ def dump(viewer, patch):
     """The file's content; ``left_out`` names what of the scene is not in it."""
     objects, left_out = [], []
     for asset in viewer.geometry.values():
-        if asset.meta['kind'] != 'mesh' and asset.meta['count'] <= MAX_VERTICES:
+        if asset.meta['kind'] in ('points', 'lines') and asset.meta['count'] <= MAX_VERTICES:
             objects.append(_dump_object(asset, viewer._origin))
         else:
             left_out.append(f'object {asset.meta["id"]!r}')

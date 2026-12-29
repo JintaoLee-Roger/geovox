@@ -62,7 +62,7 @@ More: [Surfaces from volumes and interpretations](docs/scenes.md#surfaces-from-v
 ## 5. View and interaction
 
 - **Camera**: rotate, pan, zoom, field of view, scale of each axis.
-- **Axes**: ticks, names, slice position labels, frame, grid, orientation widget, north arrow; each part optional (`Viewer(axes=True)`).
+- **Axes**: ticks, names, slice position labels, frame, grid, orientation widget, north arrow; each part optional (`Viewer(axes=True)`). One text size for axes, labels and colorbar (`axes=dict(font_size=18)`).
 - **Clipping** by a box and by a plane (`update_scene(clip=...)`); single objects can stay whole (`clip: false`).
 - **Picking**: a click gives the position, the value and the attributes, such as measured depth. The
   readout at the bottom left can be hidden (`show_pick=False`).
@@ -90,8 +90,10 @@ More: [Comparing datasets](docs/scenes.md#comparing-datasets)
 - **Never blocked by a slow file**: everything can be moved, colored and clipped while data are read.
 - **Slices sharpen as they are read**, and quick slices do not queue behind slow ones.
 - **Interrupt and resume**: moving on stops the reading, coming back goes on where it stopped; what has been read is used again.
+- **Back at once**: the page keeps the slices it has received (up to 256 MB); going back to one needs no network.
 - **Only what is shown is read**: a small preview first, then slices at the resolution the screen needs; the slices of hidden layers are not read, and when layers or the clip box change on the way, what has been read is used again.
 - **Large files open at once**, before their preview is complete. Files with coarser levels show those first.
+- **No preview, if you like**: `Viewer(preview=False)` reads only the slices you look at; they show zeros until their samples come.
 - **Part of a volume**: a clip box also limits what is read (`Viewer(clip=...)`), and makes the preview of that part finer.
 - **Values, not pictures**: colormap and range change without reading the slices again.
 - **Precision by choice**: 8 bits by default, refined for a narrow range; exact labels; `encoding="u16"`, `"f2"`, `"f4"`.
@@ -118,6 +120,7 @@ More: [Control from scripts and agents](docs/control.md)
 - **Interactive inference**: click, run a model, show its result on the slice (`update_slice`).
 - **New data without a reload**: `refresh_layer`, `add_layer`; several changes shown at once with `batch`.
 - **One shared scene**: every open page follows; pages opened later get the same state.
+- **Your own three.js objects**: a script draws what geovox has no function for, with NumPy arrays, files and parameters from Python; it can move, is updated in place and is part of pictures and exported files (`add_custom`).
 - **Your own page** from the same process, with your buttons and layout (`Viewer(host_dir=...)`).
 - **Embedding** in any web page, with events and linked views (`embedViewer`, `linkViews`).
 - **Jupyter**: the live viewer in a cell (`geovox.display`).

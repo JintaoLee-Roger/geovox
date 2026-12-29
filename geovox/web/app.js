@@ -134,14 +134,15 @@ function updateColorbar() {
   const dpr = window.devicePixelRatio || 1;
   const height = Math.round(0.75 * window.innerHeight);
   const ink = darkBackground(viewer) ? '#e6e9ef' : '#222222';
-  const key = itemKey(item) + `|${dpr}|${height}|${ink}`;
+  const font = viewer.axes.options.font_size;
+  const key = itemKey(item) + `|${dpr}|${height}|${font}|${ink}`;
   if (key === colorbarKey) return;
   colorbarKey = key;
   canvas.hidden = !item;
   if (!item) return;
   const bg = init.view.bg ?? '#ffffff';
-  const bar = drawColorbar(canvas, item, { height, dpr, ink, halo: bg });
-  canvas.style.top = Math.round((window.innerHeight - bar.height) / 2 - bar.titleSpace) + 'px';
+  drawColorbar(canvas, item, { height, font, dpr, ink, halo: bg });
+  canvas.style.top = Math.round((window.innerHeight - canvas.offsetHeight) / 2) + 'px';
 }
 
 // Save the view as a figure: PNG, transparent background, cropped to the content.
@@ -482,7 +483,7 @@ async function reloadPreviews() {
 // What is shown changed (the clip box): load a preview of it, if the base preview does not
 // cover it or is much coarser than it could be.
 function regionPreview() {
-  if (!viewer.layers.length || previewFactor === null) return;
+  if (!viewer.layers.length || previewFactor === null || init.view.preview === false) return;
   const strideOf = (b) => Math.max(1, Math.ceil(Math.max(...b.map(([lo, hi]) => hi - lo)) / init.preview_target));
   const inBase = (b) => b.every(([lo, hi], a) => init.preview_box[a][0] <= lo && hi <= init.preview_box[a][1]);
   const shown = viewer.shownBox();  // slices the clip leaves whole need more than the region
@@ -704,6 +705,11 @@ function build(m) {
     // a slice the region leaves out is not drawn: not read either
     onSliceSettle: (slot, index, opts) => !viewer.sliceOutside(slot) && conn.requestSlice(viewer.slices[slot].axis, index, { ...opts, slot }),
     onSliceLeave: (slot) => conn.send({ type: 'slice_moved', slot }),
+    onSliceKept: (slot, factor) => {
+      const { axis, index } = viewer.slices[slot];
+      setStatus(`${'xyz'[axis]}=${index} from memory ${factor === 1 ? 'full' : `1/${factor}`}`);
+    },
+    cacheBytes: inComparison ? 2 ** 26 : undefined,  // several of these pages are open at once
     onRegionChange: () => {
       regionPreview();
       viewer.volume.update();
@@ -799,6 +805,7 @@ async function catchUp(m) {
   await applyServerPatches(serverPatches(Math.min(scene.serverRevision, ...behind)));
   if (!scene.recovering) recoveries = 0;
   scene.serverRevision = m.revision;
+  viewer.forgetSlices();  // the data may have changed meanwhile
   viewer._refetchSlices();
   viewer.volume.error = null;  // try again
   panel.build();
@@ -879,13 +886,13 @@ const conn = new Connection({
     viewer.removeSlice(slot);
     panel.build();
   }),
-  slice_changed: push((m) => viewer.refreshPlane(m.axis, m.index)),
+  slice_changed: push((m) => viewer.refreshPlane(m.axis, m.index, viewer.layers.findIndex((l) => l.name === m.layer))),
   preview_patch: (f) => queuePush(() => handleFrame(f)),
   // the base preview got its patch (preview_patch, just before); a region's is read again
   region_changed: push(async (m) => {
-    viewer.refreshBox(m.box);
-    changed(m.layer);
     const k = viewer.layers.findIndex((l) => l.name === m.layer);
+    viewer.refreshBox(m.box, k);
+    changed(m.layer);
     viewer.volume.changed(viewer.layers[k]?.uid, m.box);
     if (previewRegion && viewer.previewLayers().includes(k)) await loadRegion(previewRegion, [m.layer]);
     else viewer.dropRegionPart(k);

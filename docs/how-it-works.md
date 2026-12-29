@@ -62,6 +62,8 @@ work, a chunked format (Zarr, HDF5, seisvol) helps a lot. For a quick look at a 
 inside is read. And [volume rendering](faq.md#why-does-volume-rendering-refuse-my-volume) needs all samples at once, so it is for
 volumes, or parts, that fit on the graphics card.
 
+What is done about a slow *connection* has a page of its own: [Designed for ssh](remote.md).
+
 ## In detail
 
 How this is done, for those who want to know.
@@ -88,6 +90,14 @@ How this is done, for those who want to know.
 - What has been read is used again: every layer remembers which parts of the slice are there. Adding, showing or hiding a layer, changing the clip box or trying again after an error reads
   what is missing (of a source that does not say how its data lie, the smallest box around it). A slow slice that was left or hidden is kept (one per slice, up to 256 MB) and
   goes on where it stopped when it comes back. New data of a layer are read again, the others are not.
+- A page keeps the slices it has received, up to 256 MB: going back to one shows it at once, with nothing sent or
+  read, which counts over a remote connection. Of data that have changed (`refresh_layer`, `update_slice`) they are
+  asked for again, only the layer that changed. geovox does not watch arrays or files: a change without `refresh_layer` goes unnoticed. The memory is that of the browser tab: it is empty after a reload.
+- `Viewer(preview=False)` (`geovox FILE --no-preview`) reads no preview. A preview takes few traces of a SEG-Y file,
+  but of a chunked file without coarser levels it touches nearly every chunk, so nearly the whole file is read
+  while the page is open. Without it only the slices you look at are read, and what volume rendering needs, if it is on.
+  A slice shows zeros until its samples come, and the value range is an estimate from a few traces: give `clim` or
+  `value_range` if you know them. `stats` of a whole large volume then needs `exact=True`.
 - The readout of the pointer tells what is drawn there: nothing after the value: exact; `(quantized)`;
   `(1/4)` of a slice that shows every 4th sample; `(mean, 1/4)` from a coarser level of the file;
   `(preview)`; `(loading)` when there is nothing yet; `(moving)` at the end while the picture is still that
@@ -129,9 +139,10 @@ geovox draws what other libraries compute, and reads only what is looked at. Wha
 | Slices at any angle, thick slices, values of a volume along a horizon, computed on the graphics card | The card would need the whole volume. Compute the section or the values in Python from the data: `tools.section`, `tools.sample_volume`, then show them as a mesh |
 | Filters, smoothing, statistics of the picture | A page holds rounded, sometimes coarser values. Compute with the original data, then show the result |
 | A list of classes to show and hide | A colormap in which a class is transparent does it (`colormaps.with_alpha`), or `filter` for points, lines and meshes; no data are sent again |
-| Arrows, boxes, layers with side walls | They are triangles: make them with NumPy or a mesh library and pass on one mesh, thousands of them at a time |
+| Arrows, boxes, layers with side walls | They are triangles: make them with NumPy or a mesh library and pass on one mesh, thousands of them at a time. Or draw them with [your own script](custom.md) |
 | Opacity as a freely drawn curve in volume rendering | A ramp over the clim range is quick to set and enough to find a body |
-| Shadows and realistic materials | They change colors, and here colors are values |
+| Shadows and realistic materials | They change colors, and here colors are values. For a model or a machine in the scene, [your own script](custom.md) can use them |
+| A Python function for everything three.js can do | A copy of it would always be behind. [Your own script](custom.md) uses three.js directly |
 | A parallel projection | A narrow field of view looks almost the same: `update_scene(camera={"fov": 1})` |
 | More than 5 volume layers | Every browser guarantees textures for 5. Classes can be merged into one layer; datasets can stand side by side |
 

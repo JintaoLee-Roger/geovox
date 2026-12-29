@@ -26,6 +26,7 @@ open-files
 scenes
 share
 live
+custom
 web
 ```
 
@@ -46,6 +47,7 @@ Guide for agents <guide>
 Questions and answers <faq>
 Feature overview <features>
 how-it-works
+remote
 How fast is it? <performance>
 about
 ```

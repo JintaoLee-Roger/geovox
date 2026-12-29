@@ -80,7 +80,8 @@ AXES = dict(
     north=dict(type='number', nullable=True, min=-360, max=360,
                doc='a north arrow beside the orientation widget: north points this many degrees from the x '
                    'axis toward the y axis (in samples, e.g. 90: along +y); null (default): none'),
-    font_size=dict(type='number', min=6, max=48, doc='CSS pixels'),
+    font_size=dict(type='number', min=6, max=48, doc='size of all text in the view, in CSS pixels (default 12): axes, '
+                                                      'labels of objects and the colorbar, also with the axes hidden'),
     decimals=dict(type='integer', min=0, max=6, doc='decimals of coordinates at least (default 0: as many '
                                                     'as needed); sample numbers have none'),
 )
@@ -120,7 +121,7 @@ OBJECT = dict(
     id=dict(type='string', key=True),
     visible=dict(type='boolean', doc='a visible object is loaded if needed'),
     unload=dict(type='boolean', doc='release the loaded object (hides it)'),
-    opacity=UNIT,
+    opacity=dict(UNIT, only='styled'),
     size=dict(type='number', gt=0, only='points', doc='point size (in units)'),
     width=dict(type='number', gt=0, only='lines', doc='line width (in units)'),
     units=dict(type='enum', values=['pixels', 'samples'], only='marks',
@@ -218,7 +219,7 @@ def capabilities(section=None, *, max_volume_layers):
     """What this version supports: the patch fields (type, range, read-only) and limits."""
     out = dict(
         patch=copy.deepcopy(PATCH),
-        limits=dict(max_volume_layers=max_volume_layers, object_kinds=['points', 'lines', 'mesh'],
+        limits=dict(max_volume_layers=max_volume_layers, object_kinds=['points', 'lines', 'mesh', 'custom'],
                     layer_kinds=['volume', 'mask', 'rgba']),
         colormaps=dict(bundled=colormaps.names(), also='every matplotlib name, e.g. gray, seismic, jet, viridis'),
         notes=['give only what changes; the state from get_state has the same shape',
@@ -369,7 +370,9 @@ def applies(spec, meta):
     if need is None:
         return True
     kind = meta.get('kind')
-    return dict(points=kind == 'points', lines=kind == 'lines', mesh=kind == 'mesh',
+    if kind == 'custom':  # its script decides how it looks
+        return False
+    return dict(styled=True, points=kind == 'points', lines=kind == 'lines', mesh=kind == 'mesh',
                 marks=kind in ('points', 'lines'), labeled=bool(meta.get('labels')),
                 texture=bool(meta.get('texture')),
                 values=bool(meta.get('values') or meta.get('attributes')), attributes=bool(meta.get('attributes')),

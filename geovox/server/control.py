@@ -9,7 +9,7 @@ their own view adjustments. Commands:
   checked and committed by the server, then pushed to every open page and to pages
   opened later; no browser needed
 * writes, kept with the dataset and pushed to its pages: ``upsert_points``, ``upsert_lines``, ``upsert_mesh``,
-  ``update_arrays``,
+  ``update_arrays``, ``upsert_custom``, ``update_custom`` (a script only with ``Viewer(allow_scripts=True)``),
   ``remove_object``, ``upsert_mesh_layer``, ``remove_mesh_layer``, ``add_slice``,
   ``remove_slice``, ``update_slice``, ``refresh_layer``, ``add_layer``, ``remove_layer``.
   3D data is passed as a file path the server reads (.npy or .zarr), never sent over the
@@ -46,7 +46,7 @@ DATA_ACTIONS = {'list_views', 'describe', 'capabilities', 'sample', 'stats', 'ex
 PAGE_ACTIONS = {'get_state', 'update_page', 'wait_ready', 'pick', 'convert_coordinates', 'capture'}
 WRITE_ACTIONS = {'update_scene', 'upsert_points', 'upsert_lines', 'upsert_mesh', 'update_arrays', 'remove_object', 'add_slice',
                  'remove_slice', 'update_slice', 'upsert_mesh_layer', 'remove_mesh_layer',
-                 'refresh_layer', 'add_layer', 'remove_layer', 'set_scene'}
+                 'refresh_layer', 'add_layer', 'remove_layer', 'set_scene', 'upsert_custom', 'update_custom'}
 CONTROL_MESSAGE_BYTES = 2 ** 28  # largest control message once authenticated, e.g. a written slice
 
 
@@ -241,7 +241,7 @@ class SceneControl:
         return dict(views=self._view_list())
 
     async def _capabilities(self, view_id=None, section=None):
-        return fields.capabilities(section, max_volume_layers=MAX_VOLUME_LAYERS)
+        return {**fields.capabilities(section, max_volume_layers=MAX_VOLUME_LAYERS), 'allow_scripts': self.hub.allow_scripts}
 
     @staticmethod
     def _range_source(layer, shape):
@@ -284,7 +284,7 @@ class SceneControl:
                  'indices are 0-based samples; coordinate = origin + index * step',
                  "range_source: 'value_range' (given), 'preview' (decimated samples, only of range_region if there "
                  "is one), 'source' (the file says it, or some full-resolution samples) or 'estimate' (some samples: "
-                 'the preview of a large file is still being read)',
+                 'the preview of a large file is still being read, or the program wants none)',
                  'stats counts every sample of a slice or region; its percentiles, suggested_clim and label list are a '
                  'help for choosing colors. Compute results from the original data',
                  'written_slices: slices of the layer that show what update_slice gave instead of the source; sample '
@@ -336,6 +336,10 @@ class SceneControl:
 
     # -------------------------------------------------------------- writes
     async def _write(self, action, view_id, args):
+        if args.get('script') is not None and action.endswith('_custom') and not self.hub.allow_scripts:
+            raise PermissionError('this viewer takes no scripts over the control connection, as they run in the browser of everyone who '
+                                  'has the page open. To allow it, start it with Viewer(allow_scripts=True) or geovox --allow-scripts; '
+                                  'the program of the viewer itself can always use add_custom and dataset().upsert_custom')
         targets = [Dataset(v, self.hub) for v in self._targets(view_id, args.pop('pane', None))]
         if len(targets) > 1:  # what one of them cannot take must not change the others
             for target in targets:
@@ -399,6 +403,23 @@ class SceneControl:
                 else:
                     given[part] = chunk
         meta = await target.update_arrays(object_id, **given)
+        if meta is False:
+            raise RuntimeError('superseded by a newer pick')
+        return dict(object_id=object_id, version=meta['version'])
+
+    @staticmethod
+    def _custom_data(data, arrays, files):
+        """``data`` of a custom object from its message: arrays came as binary messages, ``files`` names
+        those that are bytes."""
+        arrays = {k: a.tobytes() if k in files else a for k, a in (arrays or {}).items()}
+        return {**(data or {}), **arrays}
+
+    async def _upsert_custom(self, target, object_id, script, data=None, arrays=None, files=(), **options):
+        return self._meta(target, object_id, await target.upsert_custom(
+            object_id, script, self._custom_data(data, arrays, files), **options))
+
+    async def _update_custom(self, target, object_id, data=None, script=None, arrays=None, files=()):
+        meta = await target.update_custom(object_id, self._custom_data(data, arrays, files), script=script)
         if meta is False:
             raise RuntimeError('superseded by a newer pick')
         return dict(object_id=object_id, version=meta['version'])

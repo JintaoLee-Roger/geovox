@@ -22,6 +22,7 @@ from matplotlib.colors import to_hex
 from . import colormaps
 from .core import fields, region
 from .core.grid import OnGrid, check_data
+from .core.custom import Custom
 from .core.geometry import Geometry, polylines
 from .core.layer import MAX_VOLUME_LAYERS, Layer, RGBVolume, class_names
 from .core.urls import normalize_base_path
@@ -74,6 +75,11 @@ class Viewer:
     ``update_scene(volume=...)``). It needs every sample of the volume, or of the clip box, on the
     graphics card: an error when they do not fit. Settings has its switch and values once it has been on.
 
+    ``preview=False`` reads no preview of the volumes: only the slices that are looked at (and what
+    volume rendering needs, if it is on). For a chunked file without coarser levels a preview means
+    reading nearly all of it. A slice shows zeros until its samples come; the value range is an
+    estimate from a few traces, so give ``value_range`` or ``clim`` when you know them.
+
     Set ``base_path='/viewer'`` to mount the viewer beside a host app on the
     same origin. Forward requests under that prefix with the original path
     and Host, including WebSocket upgrades. The empty prefix serves at /.
@@ -82,6 +88,10 @@ class Viewer:
     the views; served at ``/app/`` on the viewer's origin, and ``/`` opens it. Same origin:
     no second server and no ``embed_origins``. Its files are public to whoever reaches the
     port, like the viewer; with ``on_message`` the page calls back into Python.
+
+    ``allow_scripts=True``: whoever has the control token may also send scripts of custom objects
+    (``SceneClient.upsert_custom``, MCP). They run in the browser of everyone who has the page open. This
+    program itself can always add them (``add_custom``).
     """
 
     _server_class = Server
@@ -93,7 +103,8 @@ class Viewer:
                  line_color='#ffffff', line_width=1.5,
                  drag_mode=False, full_res_drag=False, lighting=None, antialias=True, panel_open=False, controls=True, credit=True,
                  show_probe=False, show_pick=True, compression='auto', embed_origins=(), colorbar='auto', base_path='',
-                 title=None, remember_view=True, host_dir=None, axes=False, clip=None, volume_rendering=False):
+                 title=None, remember_view=True, host_dir=None, axes=False, clip=None, volume_rendering=False, preview=True,
+                 allow_scripts=False):
         self.host, self.port = host, port
         self._host_dir = None
         if host_dir is not None:
@@ -124,6 +135,7 @@ class Viewer:
             raise ValueError(f'invalid color: {exc}') from None
         if colorbar is not None and not isinstance(colorbar, str):
             raise ValueError("colorbar must be 'auto', None, a layer name or a value-colored object id")
+        self.allow_scripts = bool(allow_scripts)
         self.view = dict(axis_scales=axis_scales, fov=fov, bg=bg, colorbar=colorbar,
                          camera=self._camera(camera), slice_visible=slice_visible,
                          intersection_lines=bool(intersection_lines), line_color=line_color,
@@ -132,7 +144,7 @@ class Viewer:
                          panel_open=bool(panel_open), controls=bool(controls), credit=bool(credit), show_probe=bool(show_probe),
                          show_pick=bool(show_pick),
                          mesh_lighting=bool(mesh_lighting),
-                         mesh_dynamic_light=bool(mesh_dynamic_light), remember_view=bool(remember_view),
+                         mesh_dynamic_light=bool(mesh_dynamic_light), remember_view=bool(remember_view), preview=bool(preview),
                          axes=self._axes(axes), clip=self._clip(clip), volume=self._volume_rendering(volume_rendering))
         self.coordinates = self._coordinates(coordinates)
         self._has_units = coordinates is not None
@@ -509,10 +521,37 @@ class Viewer:
         not cut this object."""
         return self._add_geometry(object_id, name, points, **style)
 
-    def _add_geometry(self, object_id, name, vertices, **kwargs):
+    def add_custom(self, object_id, script, data=None, *, name=None, visible=True, clip=True, bounds=None):
+        """Register an object that a script of yours draws with three.js: whatever the viewer has no
+        function for. See the page "Your own three.js objects" of the documentation::
+
+            v.add_custom('stress', 'arrows.js', data=dict(pos=xyz.astype('f4'), dir=vectors.astype('f4'), scale=2.0))
+
+            // arrows.js
+            export default function ({ THREE, group, data }) { group.add(...); }
+
+        ``script``: a ``.js`` file, also with files it imports by relative paths, or the source itself. It
+        exports one function by default, which adds what it makes to ``group``; positions there are sample indices.
+        ``data``: a dict. NumPy arrays arrive as typed arrays with a ``shape`` (their type stays: three.js
+        draws float32, not float64), ``bytes`` as an ArrayBuffer, everything else as JSON.
+
+        It is shown, hidden and removed like the other objects. ``clip=False``: the clip box and plane do
+        not cut it. ``bounds`` ((x0, y0, z0), (x1, y1, z1)): where it is; needed only if the scene
+        has no volume and no other object. While serving: ``upsert_custom`` / ``update_custom`` of ``dataset()``."""
+        self._check_id(object_id)
+        asset = Custom(object_id, script, data, name=name, visible=visible, clip=clip, bounds=bounds)
+        if self._origin is not None:
+            asset.move_origin(self._origin)
+        self.geometry[object_id] = asset
+        return self
+
+    def _check_id(self, object_id):
         if (not isinstance(object_id, str) or not re.fullmatch(r'[\w-]+', object_id)
                 or object_id in self.geometry):
             raise ValueError('geometry ID must be unique and contain only letters, digits, _ or -')
+
+    def _add_geometry(self, object_id, name, vertices, **kwargs):
+        self._check_id(object_id)
         asset = Geometry.build(object_id, name or object_id, vertices, **kwargs)
         if fields.colored(asset.meta):
             colormaps.lut(asset.meta['cmap'])
@@ -529,8 +568,10 @@ class Viewer:
         moved along, so every coordinate shown or reported is the one given."""
         if self._origin is not None:
             return
-        low, high = (f(side, axis=0) for f, side in zip((np.min, np.max),
-                                                        zip(*(a.bounds() for a in self.geometry.values()))))
+        known = [box for box in (a.bounds() for a in self.geometry.values()) if box is not None]
+        if not known:
+            raise ValueError('nothing says where the scene is: give add_custom bounds=((x0, y0, z0), (x1, y1, z1))')
+        low, high = (f(side, axis=0) for f, side in zip((np.min, np.max), zip(*known)))
         size = high - low
         size = np.maximum(size, (size.max() or 1.0) * 1e-3)  # a flat object still has a box
         # scene indices run from -0.5 to n - 0.5 along an axis, as for a volume of n samples
@@ -560,6 +601,9 @@ class Viewer:
         """Base volume: an array, or the path of a .npy file (memory-mapped), a .zarr array, a
         SEG-Y file or a seisvol layer (``survey.slmdb/rgt/v1``). A path also gives the coordinates
         its file holds, unless ``Viewer(coordinates=...)`` did.
+
+        The data are not copied and not watched: after writing into the array or file while the
+        viewer runs, call ``viewer.dataset().refresh_layer(...)``, else pages show old values.
 
         ``cmap``: a name, a matplotlib Colormap, a color array/list (see
         ``geovox.colormaps``), or ``{'x': ..., 'y': ..., 'z': ...}`` per slice axis.
@@ -803,6 +847,7 @@ class Viewer:
         if layer.contours and layer.encoding == 'rgba':
             raise ValueError('an RGB(A) volume has no values, so no contours')
         box = region.region_box(self.view['clip'], self.shape if shape is None else shape)
+        layer.previewed = self.view['preview']
         layer.prepare(region.preview_stride(box), box)
         if layer.norm == 'log' and layer.clim[1] <= 0 and not layer.estimated:
             raise ValueError(f'norm log needs positive values; the layer has none above {layer.clim[1]:g} (its clim)')

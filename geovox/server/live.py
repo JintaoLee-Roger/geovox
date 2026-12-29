@@ -26,6 +26,7 @@ import numpy as np
 
 from .. import colormaps
 from ..core import fields
+from ..core.custom import Custom
 from ..core.geometry import LINE_ARRAYS, Geometry, polylines
 from ..core.region import Slice, ranges
 from . import scene_file
@@ -134,6 +135,19 @@ def slice_replacement(viewer, axis, position, data, layer):
     return found, axis, position, None if data is None else slice_array(viewer, axis, data)
 
 
+def check_id(object_id):
+    if not isinstance(object_id, str) or not re.fullmatch(r'[\w-]+', object_id):
+        raise ValueError('object_id must contain only letters, digits, _ or -')
+
+
+def custom_object(viewer, object_id):
+    asset = viewer.geometry.get(object_id)
+    if asset is None or asset.meta['kind'] != 'custom':
+        known = sorted(k for k, a in viewer.geometry.items() if a.meta['kind'] == 'custom')
+        raise ValueError(f'no custom object {object_id!r}; custom objects are {", ".join(known) or "none"}')
+    return asset
+
+
 def mesh_object(viewer, object_id):
     asset = viewer.geometry.get(object_id)
     if asset is None or asset.meta['kind'] != 'mesh':
@@ -192,6 +206,7 @@ class Page:
         self.export = None      # (key, HTML) made for this page (Save HTML), until the next one
         self._exporting = False
         self.figure = None      # (key, PDF) made for this page (Save PDF), until the next one
+        self.feeds = {}         # slot -> SliceFeed, what sends its slices
         self.uploads = {}       # id: bytearray, large data the page sends in parts
 
     @property
@@ -533,6 +548,8 @@ class Dataset:
             mesh_object(v, args['object_id'])
         elif action == 'update_arrays' and args['object_id'] not in v.geometry:
             raise KeyError(f'no object {args["object_id"]!r}')
+        elif action == 'update_custom':
+            custom_object(v, args['object_id'])
 
     async def _get_state(self, view_id):
         return await self.hub._server.control.page_state(self.viewer, view_id)
@@ -641,6 +658,8 @@ class Dataset:
         asset = self.viewer.geometry.get(object_id)
         if asset is None:
             raise KeyError(f'no object {object_id!r}')
+        if asset.meta['kind'] == 'custom':
+            raise ValueError(f'{object_id!r} is a custom object: use update_custom')
         if object_id in self.viewer._runtime_pending:
             raise RuntimeError(f'object {object_id!r} is being replaced by an upsert')
         before = asset.meta.get('version'), asset.payload, asset.parts()
@@ -660,8 +679,7 @@ class Dataset:
         faces), 'lines' with those of ``polylines`` (lines)."""
         if _stale():
             return False
-        if not isinstance(object_id, str) or not re.fullmatch(r'[\w-]+', object_id):
-            raise ValueError('object_id must contain only letters, digits, _ or -')
+        check_id(object_id)
         explicit = set(style) | ({'name'} if name is not None else set())
         view = self.viewer.view
         lighting = style.pop('lighting', view['mesh_lighting'])
@@ -676,6 +694,16 @@ class Dataset:
             vertices, segments, arrays = polylines(shape['lines'], style.pop('segments', None), **arrays)
             return Geometry.build(object_id, name or object_id, vertices, segments=segments, **arrays, **style)
 
+        def meta(asset):
+            if fields.colored(asset.meta):
+                colormaps.lut(asset.meta['cmap'])
+            if kind == 'mesh':
+                asset.meta.update(lighting=bool(lighting), dynamic_light=bool(dynamic_light))
+
+        return await self._put(object_id, build, explicit, meta)
+
+    async def _put(self, object_id, build, explicit, ready=lambda asset: None):
+        """Make an object (``build``, in a thread) and put it in the place of the one with this id."""
         version = next(_versions)
         pending = self.viewer._runtime_pending
         pending[object_id] = version
@@ -684,8 +712,7 @@ class Dataset:
             if self.viewer._origin is not None:
                 await asyncio.to_thread(asset.move_origin, self.viewer._origin)
             asset.exact = None
-            if fields.colored(asset.meta):
-                colormaps.lut(asset.meta['cmap'])
+            ready(asset)
             if pending.get(object_id) != version:
                 raise RuntimeError('superseded by a newer update of the same object')
         finally:
@@ -693,8 +720,6 @@ class Dataset:
                 del pending[object_id]
         if _stale():
             return False
-        if kind == 'mesh':
-            asset.meta.update(lighting=bool(lighting), dynamic_light=bool(dynamic_light))
         asset.meta.update(version=version, made=version)  # update_arrays gives a new version, but it stays the same object
         old, keep = self.viewer.geometry.get(object_id), []
         if old is not None:  # what update_scene has set stays where it still fits: in the open pages, and for later ones
@@ -705,8 +730,39 @@ class Dataset:
         self._push('geometry_changed', object=asset.meta, keep=keep)
         return asset.meta
 
+    async def upsert_custom(self, object_id, script, data=None, **options):
+        """Add or replace an object that a script draws with three.js, see ``Viewer.add_custom``; options:
+        name, visible, clip, bounds. An
+        error in the script is raised by ``wait_ready`` of a page, and is the ``error`` of the object
+        in ``get_state``; the object shown before stays."""
+        return await self._call(self._upsert_custom, object_id, script, data, options)
+
+    async def _upsert_custom(self, object_id, script, data, options):
+        if _stale():
+            return False
+        check_id(object_id)
+        return await self._put(object_id, lambda: Custom(object_id, script, data, **options), set(options))
+
+    async def update_custom(self, object_id, data=None, *, script=None):
+        """Change some of the data of a custom object, or its script. Only what is given is sent. The script gets
+        it through the ``update`` it returned; without one it runs again, with the data the page has."""
+        return await self._call(self._update_custom, object_id, data, script)
+
+    async def _update_custom(self, object_id, data, script):
+        if _stale():
+            return False
+        asset = custom_object(self.viewer, object_id)
+        if object_id in self.viewer._runtime_pending:
+            raise RuntimeError(f'object {object_id!r} is being replaced by an upsert')
+        before = asset.meta.get('version'), asset.payload, asset.parts()
+        parts = asset.update(data, script)
+        asset.keep_version(*before)
+        asset.meta['version'] = next(_versions)
+        self._push('geometry_arrays', object=asset.meta, parts=parts)
+        return asset.meta
+
     async def remove_object(self, object_id):
-        """Remove a points or mesh object; returns whether it existed."""
+        """Remove an object of any kind; returns whether it existed."""
         return await self._call(self._remove, object_id)
 
     async def _remove(self, object_id):
@@ -795,12 +851,15 @@ class Dataset:
                 v.overrides.pop(key, None)
             else:
                 v.overrides[key] = array
-            self._push('slice_changed', axis=axis, index=position)
+            self._push('slice_changed', layer=found.name, axis=axis, index=position)
         return True
 
     # ---- volume layers
     async def refresh_layer(self, layer=None, region=None, data=None, *, value_range=None, clim=None):
         """A layer's data changed: pages update the content, their view stays.
+
+        Call it after every change of an array or file that is shown: geovox does not watch them,
+        and pages keep the slices they have received. Without it they go on showing the old values.
 
         * data changed in place (e.g. labels written into the array or a memmap): give
           ``region={'x': [start, stop], ...}`` around the change (missing axes = whole
@@ -949,6 +1008,9 @@ class Dataset:
                 l.id = i  # texture slots; layers are named outside
             v.overrides = {k: d for k, d in v.overrides.items() if k[0] != found.name}
             v._previews.drop(found.name)
+            for page in self.pages():
+                for feed in page.feeds.values():
+                    feed.layers_removed()
             merged = {}
             for p in [*([v.scene_base[1]] if v.scene_base else []), *(p for _, p in v.scene_log)]:
                 merged = merge_patch(merged, p)

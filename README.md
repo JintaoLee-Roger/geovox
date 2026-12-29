@@ -71,7 +71,8 @@ Start geovox where the data are, forward one port, and open the page in the brow
 first, and the server needs no display. Turning, zooming and recoloring run on your graphics card and do not wait for the
 network. A slow connection is no reason to wait either: a slice follows your mouse at once, coarse at first, and turns sharp
 when you stop. Only what you look at travels. Your agent can work on the server, next to the data and the GPU, in the same scene.
-[Video: a raw file of 4.9 GB on a server, 5.3 MB sent](https://geovox.readthedocs.io/en/latest/gallery/ssh.html) · [Data on a server](https://geovox.readthedocs.io/en/latest/open-files.html#on-a-server)
+[Video: a raw file of 4.9 GB on a server, 5.3 MB sent](https://geovox.readthedocs.io/en/latest/gallery/ssh.html) · [Data on a server](https://geovox.readthedocs.io/en/latest/open-files.html#on-a-server) ·
+[How it is designed](https://geovox.readthedocs.io/en/latest/remote.html)
 
 ### 3. Large volumes on slow storage: a slice may be late, you never wait
 
@@ -134,6 +135,14 @@ them; a new result replaces the old one in the open scene. You keep code you can
 with three dependencies.
 Examples: [CO2 plume](https://geovox.readthedocs.io/en/latest/gallery/co2.html) · [stress around a tunnel](https://geovox.readthedocs.io/en/latest/gallery/stress-tensors.html) ·
 [two attributes, one color](https://geovox.readthedocs.io/en/latest/gallery/crossplot.html) · [RGT contours without extracting them](https://geovox.readthedocs.io/en/latest/gallery/rgt-contours.html).
+
+### three.js is open to you
+
+The scene is drawn with [three.js](https://threejs.org). When geovox has no function for what you have in mind, moving
+particles, symbols, a model from another program or your own shader, a short script draws it into the same scene, with your
+NumPy arrays as they are. Agents write such scripts well, and get the error with its line when one fails.
+[Water on its way to a well](https://geovox.readthedocs.io/en/latest/gallery/moving-water.html) ·
+[How to write one](https://geovox.readthedocs.io/en/latest/custom.html)
 [Why this is better](https://geovox.readthedocs.io/en/latest/faq.html#why-does-geovox-have-no-algorithms-of-its-own)
 
 ### Not only grids: meshes, surfaces, wells and points
@@ -304,7 +313,7 @@ If you use geovox in your research, please cite:
   author  = {Li, Jintao},
   title   = {geovox: Interactive browser-based visualization of large geoscience volumes},
   year    = {2026},
-  version = {0.0.4},
+  version = {0.0.5},
   url     = {https://github.com/JintaoLee-Roger/geovox}
 }
 ```

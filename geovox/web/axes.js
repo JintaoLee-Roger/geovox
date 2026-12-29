@@ -374,8 +374,8 @@ export class Axes {
   // transparent: no background to outline the text with; gizmo false: leave out the
   // orientation widget, whatever the option says; origin: the point of the view (CSS px) at the
   // top left of ctx, for a picture of a part of it
-  drawTo(ctx, W, H, s, { transparent = false, gizmo: widget = true, origin = { x: 0, y: 0 } } = {}) {
-    const o = { ...this.options, gizmo: this.options.gizmo && widget }, theme = this.theme(), layout = this.layout;
+  drawTo(ctx, W, H, s, { transparent = false, gizmo: withGizmo = true, origin = { x: 0, y: 0 } } = {}) {
+    const o = { ...this.options, gizmo: this.options.gizmo && withGizmo }, theme = this.theme(), layout = this.layout;
     if (!o.visible || !layout) return;
     const px = (v) => Math.round(v * s) / s;
     const fs = o.font_size;
@@ -399,9 +399,11 @@ export class Axes {
     ctx.save();
     ctx.setTransform(s, 0, 0, s, -origin.x * s, -origin.y * s);
     const occupied = [];
-    const gizmo = { x: GIZMO.margin, y: H - GIZMO.margin - GIZMO.size, w: GIZMO.size, h: GIZMO.size };
+    const grow = Math.max(1, fs / 12);  // the widgets grow with the text in them
+    const gsize = GIZMO.size * grow, nsize = NORTH.size * grow;
+    const gizmo = { x: GIZMO.margin, y: H - GIZMO.margin - gsize, w: gsize, h: gsize };
     if (o.gizmo) occupied.push(gizmo);
-    const north = { x: GIZMO.margin + (o.gizmo ? GIZMO.size + 4 : 0), y: H - GIZMO.margin - NORTH.size, w: NORTH.size, h: NORTH.size };
+    const north = { x: GIZMO.margin + (o.gizmo ? gsize + 4 : 0), y: H - GIZMO.margin - nsize, w: nsize, h: nsize };
     if (o.north != null) occupied.push(north);
 
     // bands along the tick edges: slice badges keep off them
@@ -472,9 +474,19 @@ export class Axes {
       }
     }
 
-    if (o.gizmo) this._gizmo(ctx, gizmo, theme, fs);
-    else this.gizmoHits = [];
-    if (o.north != null) this._north(ctx, north, theme, fs, o.north);
+    const widget = (box, size, draw) => {
+      ctx.save();
+      ctx.translate(box.x, box.y);
+      ctx.scale(grow, grow);
+      draw({ x: 0, y: 0, w: size, h: size }, fs / grow);
+      ctx.restore();
+    };
+    this.gizmoHits = [];
+    if (o.gizmo) {
+      widget(gizmo, GIZMO.size, (box, size) => this._gizmo(ctx, box, theme, size));
+      this.gizmoHits = this.gizmoHits.map((h) => ({ ...h, x: gizmo.x + h.x * grow, y: gizmo.y + h.y * grow, r: h.r * grow }));
+    }
+    if (o.north != null) widget(north, NORTH.size, (box, size) => this._north(ctx, box, theme, size, o.north));
     ctx.restore();
   }
 

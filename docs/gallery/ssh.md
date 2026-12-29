@@ -43,4 +43,4 @@ The same with a scene of your own: start it with `Viewer(port=8090)` in a script
 
 Data: Parihaka 3D, New Zealand Petroleum & Minerals.
 
-More: [On a server](../open-files.md#on-a-server)
+More: [On a server](../open-files.md#on-a-server) · [Designed for ssh](../remote.md)

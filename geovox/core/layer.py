@@ -177,6 +177,7 @@ class Layer:
     blend: str = 'over'   # 'over' | 'add': colors added to those of the layers below
     contours: list = ()   # contour lines on the slices, see fields.CONTOUR
     scale: int = 0       # changes when the value range / clim are replaced (refresh_layer)
+    previewed: bool = True  # False: its preview is never read (Viewer(preview=False)), the range stays an estimate
     placement: dict = field(default_factory=dict)  # origin, step, nodata as given; new data is placed the same
     _pv: np.ndarray = field(default=None, repr=False)  # base preview: every stride-th sample of box
     _pbox: list = field(default=None, repr=False)
@@ -188,6 +189,7 @@ class Layer:
     _turns: object = field(default=None, repr=False)    # reads.Turns of the file, None: in memory
     _own_clim: bool = field(default=False, repr=False)  # not given by the caller
     _guessed: bool = field(default=False, repr=False)   # the encoding is from a single value
+    _drawn: object = field(default=None, repr=False)    # Codes of the volume rendering, without a preview
     _log: tuple = field(default=None, repr=False)       # (what they are for, codes), see log_codes
 
     def prepare(self, stride, box):
@@ -197,6 +199,9 @@ class Layer:
         self._pbox = [tuple(b) for b in box]
         self._pv, self.estimated, self.unsettled = None, False, False
         self._turns = reads.turns_of(self.data)
+        if not self.previewed:
+            self._reading = self._drawn = None
+            return self._estimate()
         self._reading = reads.Volume(self.data, box, stride)
         progress = getattr(self.data, 'progress', None)  # app.browse: shown while a file opens
         started = time.monotonic()
@@ -218,7 +223,7 @@ class Layer:
 
     # What follows from the data: all that is another when the data are replaced
     FROM_DATA = ('data', 'vrange', 'vrange_source', 'qlo', 'qscale', 'clim', 'value_range', 'generation', 'encoding',
-                 'estimated', 'unsettled', '_pv', '_pbox', '_reading', '_turns', '_own_clim', '_guessed')
+                 'estimated', 'unsettled', '_pv', '_pbox', '_reading', '_turns', '_own_clim', '_guessed', '_drawn')
 
     def with_data(self, data, clim, value_range, stride, box):
         """A copy of this layer over new data, prepared: ``take_data`` of it cannot fail."""
@@ -240,14 +245,14 @@ class Layer:
             self.translucent = bool(self._pv[..., 3].min(initial=255) < 255)
 
     def _estimate(self):
-        """The preview takes long: the range from what the file says of its values, else from some
+        """The preview takes long or is not wanted: the range from what the file says of its values, else from some
         traces and the part of the preview that has been read."""
         if self.encoding == 'rgba':  # drawn as if some colors were translucent: known later
             self.translucent = True
             return self._scale(None, 'estimate')
         stats = getattr(self.data, 'stats', None) or {}
         sample = [] if stats.get('usual') else [reads.scattered(self.data, self._pbox)]
-        if not getattr(self.data, 'lods', ()) and (seen := self._reading.seen()) is not None:
+        if self._reading is not None and not getattr(self.data, 'lods', ()) and (seen := self._reading.seen()) is not None:
             sample.append(np.asarray(seen).ravel())
         self.estimated = True
         self._scale(np.concatenate(sample) if sample else np.zeros(0, self.data.dtype), 'estimate', stats)
@@ -342,6 +347,8 @@ class Layer:
             both = np.append(finite[::max(1, finite.size // 500_000)].astype(np.float64), [lo, hi, *self.vrange])
             self._scale(both.astype(values.dtype) if values.dtype.kind in 'biu' else both, 'estimate')
             self.unsettled = False
+            if not self.previewed:  # a volume rendering may be there already, in the codes from before
+                self.generation, self._drawn = next(_generations), None
             return 'style'
         if self.value_range is None:
             self.vrange = (min(lo, self.vrange[0]), max(hi, self.vrange[1]))
@@ -391,6 +398,9 @@ class Layer:
 
     def preview_values(self):
         """The samples of the base preview; an error while they are still being read."""
+        if not self.previewed:
+            raise ValueError(f'layer {self.name!r} is shown without a preview (Viewer(preview=False)): ask for a '
+                             'slice or a region, or for exact=true, which reads the whole layer')
         if self._pv is None:
             raise ValueError(f'the preview of layer {self.name!r} is still being read (a large file): '
                              'try again later, or ask for a slice or a region')
@@ -413,6 +423,8 @@ class Layer:
     def byte_codes(self):
         """Codes of one byte for volume rendering, whatever the slices are sent as."""
         codes = self.codes
+        if not self.previewed:  # an estimated range still grows: all blocks get the same codes
+            codes = self._drawn = self._drawn or codes
         if codes.encoding == 'u16':
             return Codes('u8', codes.qlo, codes.qscale * 65534 / 254)
         if codes.encoding == 'label':  # numbers up to 254 keep a code each
@@ -423,9 +435,10 @@ class Layer:
     def log_codes(self):
         """As ``byte_codes``, but of log(value), and the least value they hold (> 0; what is below
         counts as it): even steps of the values would leave a single code for the lower decades."""
-        pv, of = self._pv, (self.generation, *self.vrange)
+        of = (self.generation, *(self.vrange if self.previewed else ()))
         if self._log is None or self._log[0] != of:
-            positive = pv[::max(1, len(pv) // 64)]
+            pv = self._pv
+            positive = reads.scattered(self.data, self._pbox) if pv is None else pv[::max(1, len(pv) // 64)]
             positive = positive[(positive > 0) & np.isfinite(positive)]
             low, high = (float(v) for v in self.vrange)
             if self.value_range is None or low <= 0:
@@ -471,8 +484,8 @@ class Layer:
                 return False
             if data is not None:
                 self.data, self._turns = data, reads.turns_of(data)
-            self._reading = reads.Volume(self.data, self._pbox, stride)
-            self.generation = next(_generations)
+            self._reading = reads.Volume(self.data, self._pbox, stride) if self.previewed else None
+            self.generation, self._drawn = next(_generations), None
             return None
         # base-preview indices i with origin + i*stride in [lo, hi)
         pbox = [(min(max(-(-(lo - o) // stride), 0), n), min(max(-(-(hi - o) // stride), 0), n))

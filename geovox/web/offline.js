@@ -124,8 +124,10 @@
     const code = JSON.parse(new TextDecoder().decode(await inflate(await bytes('code'))));
     const map = document.createElement('script');
     map.type = 'importmap';
-    map.textContent = JSON.stringify({ imports: Object.fromEntries(Object.entries(code).map(([name, source]) =>
-      [name, URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))])) });
+    const imports = Object.fromEntries(Object.entries(code).map(([name, source]) =>
+      [name, URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))]));
+    imports.three = imports['geovox/three.module.js'];  // as scripts of custom objects import it
+    map.textContent = JSON.stringify({ imports });
     document.head.append(map);
     await import('geovox/app.js');
   })().catch(fail);

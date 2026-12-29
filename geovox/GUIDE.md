@@ -91,13 +91,14 @@ there, stop and ask the person instead of changing geovox.
 | open a seisvol layer | path `survey.slmdb/rgt/v1` wherever a path is taken (`add_volume`, `add_mask`, `add_layer`, `refresh_layer`, CLI); `add_volume` takes the coordinates from the file unless `Viewer(coordinates=...)` gives them |
 | several masks or classes in one layer (at most 5 layers) | `add_mask(tools.merge_labels([(channel, 1), (fault_prob, 2, 0.5)]), cmap=colormaps.discrete([0, 1, 2], colors), classes={1: 'channel', 2: 'fault'})`: merged slice by slice as it is read, also from paths |
 | axes: ticks, axis names, slice position labels, grid, orientation widget, north arrow | `Viewer(axes=True)` or `axes=dict(labels='index', badges=True, north=30, ...)` (north: degrees from the x axis toward y); live: `update_scene(axes={...})` |
+| text too small or too large (it differs between systems and screens): axes, labels of objects, colorbar | `update_scene(axes={'font_size': 18})` (6-48 CSS pixels, default 12; also with the axes hidden), or `Viewer(axes=dict(font_size=18))`; images and PDFs follow |
 | change one page only, not kept | `page.update_scene(patch)` / `client.update_page` / embed `updateScene` |
 | wait until a page shows the change (before reading or capturing) | `page.wait_ready()` / `client.wait_ready` / embed `waitReady()` |
 | an image of a page | `page.capture()` / `client.capture` (waits by itself) |
 | images without touching the user's pages, batch figures | `client.render_scene(datasets, scene=patch)` |
 | a file to send to someone who has no Python (report, colleague) | `viewer.export_html(path, slices={'x': [100, 200], 'z': range(50, 550, 50)})` / `client.export_html` / MCP: slices move among these positions only; look at `bytes` and `sizes` in the result; `bits=16` finer values, `compact=False` exact meshes; no volume rendering, no callbacks. The user can also do it: Settings → Save → Save HTML exports the view on screen |
 | several scenes of the same data on a website | `viewer.export_html(path, slices=..., data='demos/data')` for each, with the same `data` folder: equal slices, meshes and code are stored once and loaded when needed. These pages need a web server; for a file to send, leave `data` out |
-| data of a layer changed in place (array, memmap, zarr) | `dataset.refresh_layer(name, region={'x': [a, b]})` |
+| data of a layer changed in place (array, memmap, zarr) | `dataset.refresh_layer(name, region={'x': [a, b]})`, **every time**: geovox does not notice it by itself |
 | a new full 3D result for an existing layer | `dataset.refresh_layer(name, data=array_or_path)` |
 | switch to another sample with another value range (same layers) | `dataset.refresh_layer(name, data=..., value_range=[lo, hi], clim=None)` |
 | several changes shown at once (switch sample: refresh, add/remove layers, titles, both datasets) | `async with viewer.batch(): ...` (on the Viewer that is shown) |
@@ -129,6 +130,8 @@ there, stop and ask the person instead of changing geovox.
 | mesh grid lines | `add_mesh(..., edges=True, edge_color='#222')` (outline over the faces) or `wireframe=True` (lines only); live via `update_scene(objects=[{id, edges, wireframe}])` |
 | sharp cells and blocks | `add_mesh(..., flat_shading=True)`: every triangle lit evenly instead of smoothly across edges; live via `update_scene(objects=[{id, flat_shading}])` |
 | open a large volume on a part of it; read only what is looked at | `Viewer(clip=dict(x=[a, b], z=[c, d]))` (indices kept, `b`/`d` included); the clip box is what previews and slices read, change it live with `update_scene(clip=...)`; clip off = the whole volume (CLI `--x-range START STOP`). Value range, clim and quantization are estimated from that first region and stay: values outside the range saturate in `u8`/`u16` elsewhere, so give `value_range=(lo, hi)` when it is known (`describe` tells `range_source`, `range_region`) |
+| a chunked file without coarser levels, slow or shared storage: do not read a preview | `Viewer(preview=False)` (CLI `--no-preview`): only the slices looked at are read; they show zeros until their samples come. The range is an estimate from a few traces: give `value_range=` or `clim=`. `stats` of a whole large volume needs `exact=True` |
+| something geovox has no function for (moving particles, symbols, lights, a .glb model, an own shader) | `add_custom(id, 'draw.js' or source, dict(xyz=array, size=2.0, model=bytes))`: your script draws with three.js, see "Own three.js scripts" below. First look whether a mesh, lines or points do: those load step by step and can be clicked |
 | cut away part of the scene (look inside, half a model) | `update_scene(clip={'enabled': True, 'x': [lo, hi], 'z': [lo, None]})` box in samples (None: no limit on that side), and/or `plane: True, point, normal`; `slices: False` keeps slices whole |
 | point cloud without normals that looks flat | `add_points(..., edl=True)` (eye-dome lighting, opaque points); strength `update_scene(interaction={'edl_strength': 2})` |
 | volume rendering (channels, faults, bodies as a cloud) | `Viewer(volume_rendering=True)` or `volume_rendering=dict(opacity=[0.6, 1], density=0.2)`; live: `update_scene(volume={'enabled': True, ...})`: base layer (or `layer`) cmap and clim, `mode` `'blend'` (a cloud), `'mip'` (the largest value along each ray) or `'iso'` (an opaque surface where the ramp starts, `opacity[0]`), opacity ramp over the clim range, `symmetric` for amplitude (default: on when clim is about centered on zero), `invert`; clipped by `clip` and hidden behind slices. Every sample of the volume (or clip box) goes to the graphics card, so this is for what fits into its memory, at one byte per sample. Too much is an error, from `update_scene` or `wait_ready`: then choose a part (`clip`) or show `data[::2, ::2, ::2]`, and say so. Over a slow link the transfer takes long; `wait_ready(timeout=...)` |
@@ -160,6 +163,31 @@ first (a notebook cell run again keeps its port); `Viewer(port=0)` picks a free 
 `viewer.display(height=600)` starts it that way and shows the live viewer in the cell; later
 cells use `await v.dataset().update_scene(...)` (top-level `await`); `v.stop()` stops it.
 
+## Own three.js scripts
+
+`add_custom(object_id, script, data, name=, visible=, clip=, bounds=)`; live `dataset.upsert_custom`, `update_custom(id, data, script=)`,
+`remove_object`. From outside (`SceneClient`, MCP) only if the viewer runs with `allow_scripts=True` / `--allow-scripts`
+(`client.capabilities()` has `allow_scripts`); do not look for another way when it is off, ask the user to start it that way.
+
+```js
+export default function ({ THREE, group, data, animate, redraw, scene, camera, renderer }) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(data.xyz, 3));   // typed array, data.xyz.shape is [n, 3]
+  group.add(new THREE.Points(g, new THREE.PointsMaterial({ size: 3, color: data.color })));
+  animate((seconds) => { group.children[0].material.opacity = 1; });    // only if it moves
+  return { update(patch) {}, dispose() {}, info: { n: data.xyz.shape[0] } };   // all optional
+}
+```
+
+- Positions are sample indices, z points down. Put everything into `group`; do not change `scene`, `camera`, `renderer`.
+- Send `float32`, `int32`, `uint32` or smaller. `int64`, `bool`, `float16` raise; `float64` cannot be drawn.
+- Lights are not there: add them to `group`, or use `MeshBasicMaterial` / `MeshNormalMaterial`.
+- Transparent: `depthWrite: false`. Moving `InstancedMesh`: `frustumCulled = false`. Own `ShaderMaterial`: `clipping: true`, or `clip=False`.
+- Without `update`, the script runs again with the new data after `update_custom`; arrays that did not change are not sent again.
+- Then `wait_ready()`: it raises the error of the script with its line (also of shaders). Correct it with
+  `update_custom(id, script=...)`; the data stay. `info` is in `get_state()['objects']`. Look at the result with `capture`.
+- Not pickable, no colorbar, not in `save_scene`; in pictures and exported HTML they are.
+
 ## Details that are easy to miss
 
 - **Clicks**: a short left click on a slice/object calls `on_pick`, with the keys held. Ctrl+drag
@@ -184,6 +212,10 @@ cells use `await v.dataset().update_scene(...)` (top-level `await`); `v.stop()` 
   `view-3`, ... (`main` = the first); `viewer.dataset(pane)`, `embedViewer(el, url, {pane})`.
   `mode="swipe"` puts two in one place with a divider to drag; `mode="single"` is for blink comparison:
   `[` / `]` swap the data in one place, only differences blink. Give all the same `clim`.
+- **Say when data change**: geovox does not watch arrays or files. Pages keep the slices they have received and show
+  them again without asking, so after `volume[...] = x` or a write to an open file, call `refresh_layer` (with `region=` if only
+  a part changed). Without it a slice shows old values, with no error. `refresh_layer(data=...)`, `update_slice`, `add_layer`
+  and `remove_layer` need nothing more.
 - **New value range**: `refresh_layer(name, data=...)` keeps the layer's value range, clim and
   quantization (set at `add_*`, or fix it with `value_range=`). Add `value_range=[lo, hi]` and/or
   `clim=` to scale the layer again: clim becomes the given one (default: the new range) and

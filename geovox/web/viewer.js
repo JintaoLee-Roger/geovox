@@ -14,6 +14,7 @@ import {
 import { VolumeRendering } from './volume.js';
 import { lineObject, markPixels, oitReady } from './geometry.js';
 import { bindInput } from './input.js';
+import { SliceCache } from './slicecache.js';
 
 const otherAxes = (axis) => [0, 1, 2].filter((a) => a !== axis);
 
@@ -107,7 +108,7 @@ const LIVE_INTERVAL = 1000 / 30;
 const STAND_IN = [200, 500];
 // ------------------------------------------------------------ the viewer
 export class GeovoxViewer {
-  constructor(canvas, init, { onSliceSettle, onSliceLeave, onProbe, onPosChange, onRegionChange, keyboard = true, displayKeys = true } = {}) {
+  constructor(canvas, init, { onSliceSettle, onSliceLeave, onProbe, onPosChange, onRegionChange, onSliceKept, keyboard = true, displayKeys = true, cacheBytes } = {}) {
     this.canvas = canvas;
     this.shape = init.shape;
     this.previews = { base: null, region: null };  // {stride, origin, shape, parts} each, see setPreview
@@ -122,6 +123,8 @@ export class GeovoxViewer {
     this.showPick = this.view.show_pick ?? true;
     this.onSliceSettle = onSliceSettle ?? (() => {});  // read a slice: returns the number of the request
     this.onSliceLeave = onSliceLeave ?? (() => {});    // stop reading it: the plane has left
+    this.onSliceKept = onSliceKept ?? (() => {});      // (slot, factor) shown from the cache
+    this.sliceCache = new SliceCache(cacheBytes);
     this.onProbe = onProbe ?? (() => {});
     this.onPosChange = onPosChange ?? (() => {});  // any plane move (panel display)
     this.onRegionChange = onRegionChange;  // the clip box changed what is read (previews)
@@ -164,6 +167,9 @@ export class GeovoxViewer {
     this.scene.add(this.group);
     this.geometryGroup = new THREE.Group();
     this.group.add(this.geometryGroup);
+    this.customGroup = new THREE.Group();  // what the scripts of custom objects draw (custom.js)
+    this.group.add(this.customGroup);
+    this.animated = new Set();             // called before each frame, with its time
 
     this.camera = new THREE.PerspectiveCamera(this.view.fov ?? 30, 1, 0.1, 1000);
     this.scene.add(this.camera);
@@ -204,11 +210,17 @@ export class GeovoxViewer {
     // perf: rendered frames/s and render-call cost, reported once per second
     const perf = { frames: 0, cpu: 0, t: performance.now() };
     const loop = (now) => {
+      for (const step of this.animated) step(now);
       const drawing = this.dirty && !this.holdFrames;  // held: the old picture stays until a batch has loaded
       this.volume.pace(now, drawing);
       if (drawing) {
         const t0 = performance.now();
-        this.render();
+        try {
+          this.render();
+        } catch (error) {
+          // three.js stops at an object it cannot draw: without that one the scene goes on
+          if (!this.onRenderError?.()) throw error;
+        }
         this.volume.coarser = 1;  // for a picture that is saved between frames
         perf.cpu += performance.now() - t0;
         perf.frames++;
@@ -288,6 +300,14 @@ export class GeovoxViewer {
       const cut = object.userData.clip === false ? null : planes;
       object.traverse((part) => assign(part.material, cut));  // also its edges
     }
+    for (const object of this.customGroup.children) {
+      const cut = object.userData.clip === false ? null : planes;
+      object.traverse(({ material }) => [material].flat().forEach((m) => {
+        if (!m || (!cut && !m.userData.geovoxClip)) return;  // planes that the script has set itself stay
+        assign(m, cut);
+        m.userData.geovoxClip = !!cut;
+      }));
+    }
   }
 
   render() {
@@ -343,6 +363,7 @@ export class GeovoxViewer {
     // points are drawn only where their center is in the tile: tiles overlap by half a point
     let margin = 4;
     this.geometryGroup.traverseVisible((o) => { if (o.isPoints) margin = o.material.sizeAttenuation ? 256 : Math.max(margin, o.userData.size * k); });
+    this.customGroup.traverseVisible((o) => { if (o.isPoints) margin = 256; });
     margin = Math.min(256, Math.ceil(margin / smooth)) * smooth;
     const inner = Math.floor((Math.min(2048, r.capabilities.maxTextureSize) - 2 * margin) / smooth);  // in pixels of `out`
     const size = inner * smooth + 2 * margin;
@@ -494,8 +515,11 @@ export class GeovoxViewer {
     });
     this.camera.layers.disableAll();
     layers.forEach((layer) => this.camera.layers.enable(layer));
-    r.render(this.scene, this.camera);
-    masked.forEach((m) => { m.colorWrite = true; });
+    try {
+      r.render(this.scene, this.camera);
+    } finally {
+      masked.forEach((m) => { m.colorWrite = true; });
+    }
   }
 
   // Eye-dome lighting (Boucheny 2009): points darken where their
@@ -599,6 +623,14 @@ export class GeovoxViewer {
       box.union(part);
       grown = true;
     }
+    this.customGroup.updateMatrixWorld(true);
+    for (const object of this.customGroup.children) {
+      if (!object.visible) continue;
+      part.setFromObject(object);
+      if (part.isEmpty() || ![...part.min, ...part.max].every(Number.isFinite) || box.containsBox(part)) continue;
+      box.union(part);
+      grown = true;
+    }
     if (!grown) return;
     if (!auto.keepCenter) box.getCenter(this.controls.center);
     this.controls.fit(this._fitPoints(box, true), this._fitMargin());
@@ -683,6 +715,7 @@ export class GeovoxViewer {
       uSliceIdx: { value: null },  // of the slices, see _sliceUniforms
       uSliceVisible: { value: null },
       uShowLines: { value: this.view.intersection_lines ?? true },
+      uZero: { value: this.view.preview === false },
       uWaiting: { value: false },
       uPixels: { value: 1 },
       uLineWidth: { value: this.view.line_width ?? 1.5 },
@@ -803,6 +836,7 @@ export class GeovoxViewer {
     this.preview = [];
     this._choosePreview();
     this._rebuildMaterials();
+    this.forgetSlices();
     this._refetchSlices();
   }
 
@@ -832,16 +866,67 @@ export class GeovoxViewer {
   }
 
   // Ask for what the slice needs where it is now. live, moved: it is being dragged, was moved by hand.
-  request(slot, index = this.slices[slot].index, flags = {}) {
+  // whole: also the layers that the cache has.
+  request(slot, index = this.slices[slot].index, { whole = false, ...flags } = {}) {
     const slice = this.slices[slot];
     if (!slice.visible) return;
     const opts = this.sliceOpts(slot);
-    if (!opts.layers.length) return;
-    const held = this._held(slot, index, opts);
-    const req = this.onSliceSettle(slot, index, { ...opts, ...flags, ...(held && { held }) });
+    if (!opts.layers.length || this._fromCache(slot, index, opts)) return;
+    const held = this._held(slot, index, opts), have = whole ? [] : this._have(slot, index, opts);
+    const req = this.onSliceSettle(slot, index, { ...opts, ...flags, ...(held && { held }), ...(have.length && { have }) });
     if (!req) return;  // outside the region: not drawn
     this.lastRequest = Math.max(this.lastRequest, req);
     slice.load.asked = { req, index, key: JSON.stringify(opts), done: false, error: null };
+  }
+
+  // Show a slice that has been here before. An exported page has all of its slices anyway.
+  _fromCache(slot, index, opts) {
+    const slice = this.slices[slot], { axis, load } = slice;
+    if (this.stops || index !== slice.index || this.sliceOutside(slot)) return false;
+    const { layers: uids, factor, window } = opts;
+    const found = this.sliceCache.get({ axis, index, factor, window }, uids, this._fine(opts));
+    if (!found) return false;
+    this._left(slot);  // what is being read for this plane is not needed
+    Object.assign(load, { strips: null, part: null, picture: null, floor: this.lastRequest + 1,
+      asked: { req: null, index, key: JSON.stringify(opts), done: true, error: null } });
+    const parts = this._ofLayers(found.parts);
+    this._arrived(slot, { req: null, index }, () => this._applySlice(slot, { index, factor: found.factor, window, parts, complete: true }));
+    this.onSliceKept(slot, found.factor);
+    return true;
+  }
+
+  // The layers of a slice that the cache has: the server leaves them out if it can send the others at
+  // once, e.g. a new prediction over the same amplitudes. It names them (`kept`), see _withKept.
+  _have(slot, index, opts) {
+    const { factor, window } = opts;
+    return this.stops ? [] : this.sliceCache.some({ axis: this.slices[slot].axis, index, factor, window }, opts.layers, this._fine(opts));
+  }
+
+  // The layers left out of a slice that arrived, from the cache; null: not there any more.
+  _withKept(slot, { index, factor, window }, parts, kept) {
+    if (!kept?.length) return parts;
+    const found = this.sliceCache.get({ axis: this.slices[slot].axis, index, factor, window }, kept, []);
+    return found?.factor === factor ? [...parts, ...this._ofLayers(found.parts)] : null;
+  }
+
+  // uids of the layers that need more than one byte per sample
+  _fine(opts) {
+    return opts.f2.map((id) => this.layers[id].uid);
+  }
+
+  _ofLayers(parts) {
+    return parts.map((p) => ({ ...p, layer: this.layers.findIndex((l) => l.uid === p.uid) }));
+  }
+
+  _keep(slot, { req, index, factor, window }, parts) {
+    if (this.stops) return;
+    this.sliceCache.put(req, { axis: this.slices[slot].axis, index, factor, window },
+      parts.map((p) => ({ ...p, uid: this.layers[p.layer].uid })));
+  }
+
+  // Data have changed: the slices kept for which `stale` says so are not right any more.
+  forgetSlices(stale) {
+    this.sliceCache.forget(this.lastRequest + 1, stale);
   }
 
   // The number of the parts of a slice being read that can still be used: some layers were hidden.
@@ -973,7 +1058,14 @@ export class GeovoxViewer {
     this._refetchSlices();
   }
 
-  refreshPlane(axis, index) {
+  // a slice of a layer has changed
+  refreshPlane(axis, index, layer) {
+    const uid = this.layers[layer]?.uid;
+    this.forgetSlices((kept) => kept.uid === uid && kept.axis === axis && kept.index === index);
+    this._refetchPlane(axis, index);
+  }
+
+  _refetchPlane(axis, index) {
     this.slices.forEach((s, slot) => {
       if (s.axis !== axis || s.index !== index) return;
       this._refetch(slot);
@@ -1028,10 +1120,12 @@ export class GeovoxViewer {
     return true;
   }
 
-  // slices crossing a changed box ([[start, stop]] x 3) fetch their data again
-  refreshBox(box) {
+  // a layer has changed in a box ([[start, stop]] x 3): the slices crossing it fetch their data again
+  refreshBox(box, layer) {
+    const uid = this.layers[layer]?.uid;
+    this.forgetSlices((kept) => kept.uid === uid && box[kept.axis][0] <= kept.index && kept.index < box[kept.axis][1]);
     this.slices.forEach(({ axis, index }) => {
-      if (box[axis][0] <= index && index < box[axis][1]) this.refreshPlane(axis, index);
+      if (box[axis][0] <= index && index < box[axis][1]) this._refetchPlane(axis, index);
     });
   }
 
@@ -1172,7 +1266,13 @@ export class GeovoxViewer {
     parts.forEach((p, i) => st.parts[i].array.set(p.array, f.row0 * p.shape[1] * channels(p.dtype)));
     if (!f.final) return false;
     load.strips = null;
-    return this._arrived(slot, place, () => this._applySlice(slot, { ...place, parts: st.parts, complete: true }));
+    const all = this._withKept(slot, place, st.parts, f.kept);
+    this._keep(slot, place, st.parts);
+    if (!all) {
+      if (load.asked?.req === f.req) this.request(slot, load.asked.index, { whole: true });
+      return false;
+    }
+    return this._arrived(slot, place, () => this._applySlice(slot, { ...place, parts: all, complete: true }));
   }
 
   // A complete slice: show it, if it is of the place where the plane is, or a better stand-in.
@@ -1261,6 +1361,7 @@ export class GeovoxViewer {
     st.read = [...f.read, f.rows ? 1 : 2];
     if (f.final) {
       load.part = null;
+      this._keep(slot, place, st.data);
       return this._arrived(slot, place, () => this._showPart(slot, st, true));
     }
     if (st.index !== slice.index || this._standing(slot)) return false;

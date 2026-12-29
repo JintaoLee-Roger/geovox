@@ -468,7 +468,7 @@ export function createPanel(app) {
         el('input', { type: 'checkbox', checked: visible, 'aria-label': `Show ${name}`,
           onchange: (e) => app.update({ objects: [{ id, visible: e.target.checked }] }) }),
         el('span', {}, name), el('span', { className: 'muted' }, info)));
-      if (!visible || !layer.object) continue;
+      if (!visible || !layer.object || kind === 'custom') continue;
       if (kind === 'mesh') {
         box.append(el('div', { className: 'row', role: 'group', 'aria-label': name },
           lightingToggle('Lighting', layer.meta.lighting,

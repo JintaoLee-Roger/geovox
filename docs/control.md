@@ -173,6 +173,8 @@ Which call reaches what:
 To try something without touching what others see, use `render_scene`, or add it hidden and show it on your page only
 ([example](#looking-around-while-the-user-works)).
 
+A client can also draw with its own [three.js script](custom.md#from-another-process), if the viewer was started with `allow_scripts=True`.
+
 On a remote machine, start the viewer there with the token, forward the port (`ssh -L 8090:127.0.0.1:8090 user@server`),
 and use the same address and token on your side. Do not put the token into prompts, URLs or files you share.
 
@@ -202,7 +204,7 @@ image = await client.capture(format="png", transparent=True, trim=True)
 | One page | `get_state`, `update_page`, `wait_ready`, `pick`, `convert_coordinates`, `capture` | `update_page` changes that page only; `wait_ready` waits until it shows every committed change; `capture` waits by itself. |
 | Headless | `render_scene` | Renders in a local headless browser; the user's pages are not touched. |
 | Files | `export_html`, `save_scene`, `load_scene` | An HTML file to send, or the view to come back to, see [Saving and sharing](share.md). |
-| Data writes | `refresh_layer`, `add_layer`, `remove_layer`, `upsert_points`, `upsert_lines`, `upsert_mesh`, `upsert_mesh_layer`, `remove_mesh_layer`, `remove_object`, `add_slice`, `remove_slice`, `update_slice` | Go to a dataset (`pane=`, or `"all"`); every open page updates and reloads keep them. Source arrays are only read. |
+| Data writes | `refresh_layer`, `add_layer`, `remove_layer`, `upsert_points`, `upsert_lines`, `upsert_mesh`, `upsert_custom`, `update_custom`, `upsert_mesh_layer`, `remove_mesh_layer`, `remove_object`, `add_slice`, `remove_slice`, `update_slice` | Go to a dataset (`pane=`, or `"all"`); every open page updates and reloads keep them. Source arrays are only read. |
 
 Axes may be given as `0/1/2` or `"x"/"y"/"z"`, layers by name. `update_scene` is checked by
 the server before anything changes (fields, ranges and read-only fields as listed by
@@ -248,7 +250,8 @@ The state (`get_state`) and the patch share one shape; a patch holds only what c
 ```python
 {
   "revision": 12,                      # this page's change counter
-  "info": {"view_id": ..., "pane": "main", "shape": [nx, ny, nz], "axes": [...]},   # read-only
+  "info": {"view_id": ..., "pane": "main", "shape": [nx, ny, nz], "axes": [...],           # read-only
+           "dark": False},                                                              # a dark background: text is light
   "pending": {"slices": 0, "objects": 0, "data": 0, "total": 0},                      # read-only
   "camera": {"center": [x, y, z], "azimuth": -50, "elevation": 30, "distance": 900,   # None in a patch: fit the scene into the window
              "axis_scales": [1, 1, 1], ...},

@@ -35,6 +35,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import numpy as np
 from websockets.asyncio.client import connect
+from .core.custom import read_script, split_data
 from .core.urls import normalize_base_path
 
 
@@ -229,6 +230,7 @@ class SceneClient:
         format 'pdf' (``pixels`` 2560 unless given): the 3D scene as an image, axes, text and
         colorbar as lines and text. colorbar: with the colorbar of the page beside the image.
         dark_text: with ``transparent``, text for a light page whatever the background is here.
+        Without it, text (axes and either kind of colorbar) is light on a dark background.
         """
         if format == 'pdf' and colorbars:
             raise ValueError("a PDF has the colorbar of the page: use colorbar=True, not colorbars")
@@ -240,7 +242,7 @@ class SceneClient:
             trim=trim, padding=padding, **({} if pixels is None else dict(pixels=pixels)),
             **(dict(colorbar=True) if colorbar else {}), **(dict(dark_text=True) if dark_text else {}),
         )
-        return await self._attach_colorbars(result, colorbars, colorbar_position)
+        return await self._attach_colorbars(result, colorbars, colorbar_position, dark_text)
 
     async def render_scene(self, datasets=None, *, scene=None, width=1280, height=900,
                            max_size=1024, wait_for_detail=True, executable_path=None,
@@ -258,7 +260,7 @@ class SceneClient:
                        transparent=transparent, trim=trim, padding=padding, pixels=pixels, colorbar=colorbar, dark_text=dark_text)
         results = await render_scenes(self, self._base_url, datasets, scene=scene, width=width,
                                       height=height, capture=capture, executable_path=executable_path)
-        return [await self._attach_colorbars(result, colorbars, colorbar_position) for result in results]
+        return [await self._attach_colorbars(result, colorbars, colorbar_position, dark_text) for result in results]
 
     async def export_html(self, path, slices=None, *, scene=None, pane=None, bits=8, compact=True, data=None):
         """Write a dataset's scene as one HTML file on this machine, see ``Viewer.export_html``.
@@ -284,13 +286,14 @@ class SceneClient:
         return await self._command('set_scene', None, pane=pane, document=document)
 
     async def colorbar(self, target, *, view_id=None, pane=None, length=600, orientation='vertical',
-                       font_px=14, label=None):
+                       font_px=14, label=None, dark_text=False):
         """PNG bytes of one colorbar for a layer (name) or a value-colored object (id).
 
         Uses the view's current colormap and clim when ``view_id`` is given (or one view
-        is open), else the dataset's (``pane``).
+        is open), else the dataset's (``pane``). Its text is light when the background of that view
+        is dark; ``dark_text=True``: for a light page all the same.
         """
-        from .output.figure import colorbar_png
+        from .output.figure import INK, LIGHT_INK, colorbar_png
 
         state = None
         if view_id is not None or pane is None:
@@ -307,7 +310,7 @@ class SceneClient:
             state = dict(layers=dataset['layers'], objects=dataset.get('geometry', []))
         lut, clim, name, classes, norm = await self._colorbar_spec(state, target)
         return colorbar_png(lut, clim, label=label or name, classes=classes, norm=norm, orientation=orientation, length=length,
-                            font_px=font_px)
+                            font_px=font_px, color=LIGHT_INK if state.get('info', {}).get('dark') and not dark_text else INK)
 
     async def _colorbar_spec(self, state, target):
         """(lut, clim, name, classes, norm) of a layer or value-colored object in a scene state."""
@@ -331,18 +334,19 @@ class SceneClient:
         with urlopen(f'{self._base_url}/cmap/{quote(cmap, safe="")}', timeout=10) as response:
             return np.frombuffer(response.read(), dtype=np.uint8).reshape(256, 4)
 
-    async def _attach_colorbars(self, result, colorbars, position):
+    async def _attach_colorbars(self, result, colorbars, position, dark_text=False):
         if not colorbars:
             return result
         from PIL import Image
 
-        from .output.figure import with_colorbars
+        from .output.figure import INK, LIGHT_INK, with_colorbars
 
         if isinstance(colorbars, str):
             colorbars = [colorbars]
         header, data = result['image'].split(',', 1)
         specs = [await self._colorbar_spec(result['state'], target) for target in colorbars]
-        joined = with_colorbars(base64.b64decode(data), specs, position=position, format=result['format'])
+        joined = with_colorbars(base64.b64decode(data), specs, position=position, format=result['format'],
+                                 color=LIGHT_INK if result['state']['info']['dark'] and not dark_text else INK)
         with Image.open(io.BytesIO(joined)) as im:
             result['width'], result['height'] = im.size
         result['image'] = header + ',' + base64.b64encode(joined).decode()
@@ -404,6 +408,24 @@ class SceneClient:
         return await self._command('update_arrays', None, binary=np.concatenate(chunks),
                                    object_id=object_id, arrays=parts, pane=pane)
 
+    async def upsert_custom(self, object_id, script, data=None, *, pane=None, **options):
+        """Add or replace an object that a script draws with three.js, see ``Viewer.add_custom``: a ``.js``
+        file of this machine (with what it imports beside it) or its source, and a dict of data. options: name,
+        visible, clip, bounds. The viewer has to allow it: ``Viewer(allow_scripts=True)``. An error of the
+        script comes with ``wait_ready`` and as ``error`` of the object in ``get_state``."""
+        return await self._custom('upsert_custom', data, object_id=object_id, script=read_script(script), pane=pane, **options)
+
+    async def update_custom(self, object_id, data=None, *, script=None, pane=None):
+        """Change some of the data of a custom object, or its script; only that is sent."""
+        return await self._custom('update_custom', data, object_id=object_id,
+                                  script=None if script is None else read_script(script), pane=pane)
+
+    async def _custom(self, action, data, **args):
+        params, arrays, files = split_data(data)
+        attached = [[['arrays', key], a, None] for key, a in arrays.items()]
+        attached += [[['arrays', key], np.frombuffer(content, np.uint8), None] for key, content in files.items()]
+        return await self._command(action, attached=attached, data=params, files=list(files), **args)
+
     async def upsert_mesh_layer(self, object_id, name, values=None, *, face_values=None, pane=None, **style):
         """Color a mesh by more values, drawn over its colors: one per vertex, or ``face_values``,
         one per triangle.
@@ -447,6 +469,8 @@ class SceneClient:
     async def refresh_layer(self, layer=None, *, region=None, path=None, value_range=None, clim=None, pane=None):
         """A layer's data changed (``layer``: a name, None = the base volume): pages update
         their content, their view stays. Slices written by ``update_slice`` there are dropped.
+        Needed after every change of a file that is shown: nobody watches it, and pages keep
+        the slices they have received.
 
         ``region={'x': [start, stop], ...}``: the data was changed in place there (a memmap
         or zarr array the server reads). ``path``: replace the layer's data with this .npy

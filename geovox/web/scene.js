@@ -1,8 +1,9 @@
 import * as THREE from './vendor/three.module.js';
 import { darkBackground } from './axes.js';
-import { COLORBAR_EXTRA, colorbarItem, drawColorbar, recordColorbar } from './colorbar.js';
+import { colorbarExtra, colorbarItem, drawColorbar, recordColorbar } from './colorbar.js';
 import { Recorder } from './figure.js';
 import { GeometryLayer, fetchLut } from './geometry.js';
+import { CustomLayer } from './custom.js';
 
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
 const between = (x, a, b) => finite(x) && x >= a && x <= b;
@@ -123,8 +124,9 @@ function checkFields(where, specs, obj) {
 
 // whether an object supports a field limited to some kinds (spec.only)
 function supports(spec, meta) {
+  if (meta.kind === 'custom') return !spec.only;  // its script decides how it looks
   return {
-    undefined: true, points: meta.kind === 'points', lines: meta.kind === 'lines', mesh: meta.kind === 'mesh',
+    undefined: true, styled: true, points: meta.kind === 'points', lines: meta.kind === 'lines', mesh: meta.kind === 'mesh',
     marks: meta.kind === 'points' || meta.kind === 'lines', labeled: Boolean(meta.labels?.length),
     texture: Boolean(meta.texture),
     values: Boolean(meta.values || meta.attributes?.length), attributes: Boolean(meta.attributes?.length),
@@ -207,8 +209,11 @@ export class SceneState {
     this.compression = init.compression ?? 'auto';
     this.axes = init.coordinates;
     this.objects = new Map(init.geometry.map((meta) => [
-      meta.id, new GeometryLayer(meta, viewer.geometryGroup, viewer.meshLight, this.pane, this.axes),
+      meta.id, this._layer(meta),
     ]));
+    // a custom object that three.js cannot draw any more is taken out; whether there was one
+    viewer.onRenderError = () => [...this.objects.values(), ...this.pendingGeometry.values()]
+      .filter((layer) => layer.meta.kind === 'custom' && !layer.drawable()).length > 0;
     this.pendingGeometry = new Map();
     this.onChange = onChange;     // the panel: something it shows may have changed
     this.onSelect = onSelect;
@@ -253,6 +258,12 @@ export class SceneState {
       this.onChange();
       this.report({ interaction: { drag_mode: viewer.dragMode } });
     };
+  }
+
+  _layer(meta) {
+    const v = this.viewer;
+    return meta.kind === 'custom' ? new CustomLayer(meta, v, this.pane)
+      : new GeometryLayer(meta, v.geometryGroup, v.meshLight, this.pane, this.axes);
   }
 
   // Candidates: every volume layer (by name), and objects colored by values (by id).
@@ -375,7 +386,7 @@ export class SceneState {
       if (colored || !['clim', 'norm'].includes(key)) meta[key] = source[key];
     }
     const v = this.viewer;
-    const next = new GeometryLayer(meta, v.geometryGroup, v.meshLight, this.pane, this.axes);
+    const next = this._layer(meta);
     this.pendingGeometry.set(id, next);
     // Keep the old object visible until its replacement has been loaded.
     if (next.meta.visible) await next.load();
@@ -524,7 +535,7 @@ export class SceneState {
     return {
       revision: this.revision,
       info: { view_id: this.id, pane: this.pane, shape: v.shape, axes: this.axes, compression: this.compression,
-        server_revision: this.serverRevision },
+        server_revision: this.serverRevision, dark: darkBackground(v) },
       title: document.title,
       camera: v.getCameraState(),
       interaction: {
@@ -553,8 +564,8 @@ export class SceneState {
         ({ name, kind: encoding === 'rgba' ? 'rgba' : overlay ? 'mask' : 'volume', visible, cmap, clim, range,
           encoding, alpha, interp, excpt, norm, blend, contours, classes })),
       colorbar: this.colorbar?.name ?? null,
-      objects: [...this.objects.values()].map(({ meta: { labels, label_anchors, ...meta }, object, loading, error }) => ({
-        ...meta, ...(labels ? { labels: labels.length } : {}), loaded: !!object, loading: !!loading, error,
+      objects: [...this.objects.values()].map(({ meta: { labels, label_anchors, ...meta }, object, loading, error, info }) => ({
+        ...meta, ...(info === undefined ? {} : { info }), ...(labels ? { labels: labels.length } : {}), loaded: !!object, loading: !!loading, error,
       })),
       linked: this.linked,  // null outside a comparison page
       selection: this.selection,
@@ -791,7 +802,7 @@ export class SceneState {
   pick(x, y) {
     if (!between(x, 0, 1) || !between(y, 0, 1)) throw new Error('Viewport coordinates must be in [0, 1]');
     const v = this.viewer;
-    const objects = [...v.slices.map((s) => s.mesh), ...[...this.objects.values()].map((layer) => layer.object)]
+    const objects = [...v.slices.map((s) => s.mesh), ...[...this.objects.values()].map((layer) => (layer.meta.kind === 'custom' ? null : layer.object))]
       .filter((object) => object?.visible && object.material.opacity > 0);
     const hit = v.pickAt(x, y, objects);
     let result = null;
@@ -998,7 +1009,7 @@ export class SceneState {
     let { width, height } = image;
     if (bar) {
       record.setTransform(scale, 0, 0, scale, 0, 0);
-      recordColorbar(record, bar.item, { height: this._barHeight(height, scale), ink: bar.ink }, (size) => {
+      recordColorbar(record, bar.item, { height: this._barHeight(height, scale), font: this.viewer.axes.options.font_size, ink: bar.ink }, (size) => {
         const margin = 12, left = width / scale + margin;
         width += (size.width + 2 * margin) * scale;
         if (!paint) height = Math.round((size.height + 2 * margin) * scale);
@@ -1008,9 +1019,9 @@ export class SceneState {
     return { width: Math.round(width), height, scale, background, ops: record.ops };
   }
 
-  // The bar beside an image `height` pixels tall, in CSS px: with its title 90 % of the image.
+  // The bar beside an image `height` pixels tall, in CSS px: with the text at its ends 90 % of the image.
   _barHeight(height, scale) {
-    return Math.max(120, 0.9 * height / scale - COLORBAR_EXTRA);
+    return Math.max(120, 0.9 * height / scale - colorbarExtra(this.viewer.axes.options.font_size));
   }
 
   // The colorbar of the page on the right of an image, or alone (image null) as tall as beside one
@@ -1018,7 +1029,7 @@ export class SceneState {
   _withColorbar(image, height, { item, ink }, scale, transparent) {
     const bar = document.createElement('canvas'), margin = Math.round(12 * scale);
     const bg = '#' + this.viewer.renderer.getClearColor(new THREE.Color()).getHexString();
-    drawColorbar(bar, item, { height: this._barHeight(height, scale), dpr: scale, ink,
+    drawColorbar(bar, item, { height: this._barHeight(height, scale), font: this.viewer.axes.options.font_size, dpr: scale, ink,
       halo: transparent ? null : bg });
     const left = image ? image.width : 0, out = document.createElement('canvas');
     out.width = left + bar.width + 2 * margin;

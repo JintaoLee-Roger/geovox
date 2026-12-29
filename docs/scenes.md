@@ -133,9 +133,10 @@ v.show()
 - Meshes are lit in display space (`lighting=dict(ambient=0.3, diffuse=0.7, specular=0.15)`)
   with a camera-following or fixed light (`dynamic_light=False`), which comes from `update_scene(interaction={"light_direction": [1, 0, 0.5]})`:
   x, y, z with z up; a low light brings out small steps of a horizon. Meshes coplanar with slices are drawn on top.
-- A colorbar for one layer or value-colored mesh is shown on the right; choose it with
+- A colorbar for one layer or value-colored mesh is shown on the right, its name upright beside the numbers; choose it with
   `Viewer(colorbar=...)` or in **Settings → Axes and colorbar**. For a layer with `classes={value: name}` it
   shows one named box per class instead of numbers, in the page and in figures (`colorbars=[...]`).
+  Large and small numbers share a power of ten: 1,520,000 is 1.52 under a ×10⁶ on top of the bar.
 - Axes (off by default): `Viewer(axes=True)` shows ticks and numbers on three outer edges
   of the volume box (they move to the visible edges as the view turns), the axis names, grid
   lines on the back faces and an orientation widget (bottom left; click an axis to look along
@@ -147,6 +148,10 @@ v.show()
   `axes=dict(north=30)` when north points 30° from the x axis toward the y axis. Change them live with
   `update_scene(axes={...})` or in **Settings → Axes and colorbar**; `geovox data.npy --axes [index]`.
   Text is drawn at the screen's pixel density and again at the resolution of a capture.
+- Text size: the same number of pixels looks smaller on some systems and screens. `axes=dict(font_size=18)` or, live,
+  `update_scene(axes={"font_size": 18})` sets it for the axes, the labels of points and lines and the colorbar together
+  (6 to 48, default 12), in the page, images, PDFs and exported HTML. It has no control in Settings; an AI agent can
+  set it when asked for larger text. `Viewer(axes=...)` with a dict also shows the axes: add `visible=False` to keep them hidden.
 - The browser tab shows the dataset name (shortened; a comparison page joins the names with
   "vs"). `Viewer(title="Survey A")` sets it instead; `update_scene(title=...)` changes it live.
 

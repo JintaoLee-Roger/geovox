@@ -293,7 +293,7 @@ vec3 samp${k}(vec2 uv, vec3 pc) {
   bool useFull = use${k}();
   vec2 q = useFull ? uFullQ${k} : uPrevQ${k};
   vec3 s = vec3(0.0, 0.0, q.y);
-  if (!useFull && !(uPrevOn${k} && inPreview)) return s;
+  if (!useFull && !(uPrevOn${k} && inPreview)) return vec3(0.0, float(uZero), q.y);
   float r = useFull ? texture(uFull${k}, uv).r : texture(uPrev${k}, pc).r;
   int mode = useFull ? uFullMode${k} : uPrevMode${k};
   if (mode == 1) {
@@ -376,6 +376,7 @@ uniform float uLineWidth;
 uniform float uPixels;  // drawing buffer pixels per CSS pixel
 uniform vec3 uLineColor;
 uniform bool uHighlight;
+uniform bool uZero;     // shown without previews: 0 where nothing was read yet
 uniform bool uWaiting;  // no preview of the base yet: an empty plane shows where it is
 uniform float uFullF;  // decimation factor of the loaded 2D slice
 uniform vec2 uFullN;   // its (cols, rows)

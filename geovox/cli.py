@@ -48,7 +48,8 @@ def _name(spec):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser('geovox', epilog='Writing code or an application with geovox (people and coding '
+    p = argparse.ArgumentParser('geovox', epilog='On a server: run "ssh -L 8090:127.0.0.1:8090 user@server" on your own computer and open '
+                                'http://127.0.0.1:8090 there. Writing code or an application with geovox (people and coding '
                                 'agents): run "geovox guide" first, it prints how to use the Python and JavaScript APIs.')
     p.add_argument('volume', nargs='?', default='.', metavar='VOLUME | DIRECTORY',
                    help='a volume to show, or the directory to open files from (default: the current one)')
@@ -84,11 +85,15 @@ def main(argv=None):
     p.add_argument('--host', default='127.0.0.1')
     p.add_argument('--base-path', default='', help='mount the viewer under a prefix such as /viewer')
     p.add_argument('--embed-origin', action='append', default=[], help='allow JS control from this host origin')
+    p.add_argument('--allow-scripts', action='store_true',
+                   help='whoever has the control token may send scripts that run in the page (custom objects)')
     p.add_argument('--port', type=int, default=8090)
     p.add_argument('--controls', action=argparse.BooleanOptionalAction, default=True,
                    help='--no-controls hides Settings, e.g. to show a scene to others')
     p.add_argument('--axes', choices=('coordinate', 'index'), nargs='?', const='coordinate',
                    help='show axes; numbers as data coordinates (default) or sample indices')
+    p.add_argument('--preview', action=argparse.BooleanOptionalAction, default=True,
+                   help='--no-preview reads only the slices looked at; they show zeros until they are read')
     p.add_argument('--volume-rendering', action='store_true', help='also show the volume as a translucent cloud')
     a = p.parse_args(argv)
     if a.volume == 'guide':
@@ -109,10 +114,10 @@ def main(argv=None):
         if a.mask or a.compare or positions or clip or a.encoding != 'auto' or a.shape or a.order or a.dtype or a.offset:
             p.error('masks, comparison, slices, ranges, shape, order and encoding need a VOLUME')
         app = App(a.volume, a.host, a.port, cmap=a.cmap, mask_cmap=a.mask_cmap, compression=a.compression,
-                  embed_origins=a.embed_origin, base_path=a.base_path,
+                  embed_origins=a.embed_origin, base_path=a.base_path, allow_scripts=a.allow_scripts,
                   open_browser=_can_dialog(a.host) if a.browser is None else a.browser,
                   view_options=dict(axes=dict(labels=a.axes) if a.axes else False, controls=a.controls,
-                                    volume_rendering=a.volume_rendering))
+                                    volume_rendering=a.volume_rendering, preview=a.preview))
         if not _is_loopback(a.host):
             print(f'warning: everyone who can reach {a.host}:{a.port} can read the volumes in {app.root}')
         try:
@@ -124,9 +129,9 @@ def main(argv=None):
     def make_view(volume, masks):
         data, how = _load(volume, {k: v for k, v in given.items() if v is not None})
         v = Viewer(coordinates=getattr(data, 'coordinates', None), host=a.host, port=a.port, compression=a.compression,
-                   embed_origins=a.embed_origin, base_path=a.base_path,
+                   embed_origins=a.embed_origin, base_path=a.base_path, allow_scripts=a.allow_scripts,
                    axes=dict(labels=a.axes) if a.axes else False, clip=clip or None, controls=a.controls,
-                   volume_rendering=a.volume_rendering)
+                   volume_rendering=a.volume_rendering, preview=a.preview)
         v.add_volume(data, name=getattr(data, 'title', None) or _name(volume), cmap=a.cmap, encoding=a.encoding, pos=positions)
         v.layers[0].title_amplitude()
         base = how or dict(shape=list(v.shape), order='ixt')

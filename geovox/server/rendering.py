@@ -61,7 +61,7 @@ async def body(layer, box, index=None, compress=True, log=False):
     region.check_rendering(box)
     if layer.encoding == 'rgba':
         raise ValueError(f'layer {layer.name} is RGB(A): only values can be rendered')
-    if not layer.has_preview:
+    if not layer.has_preview and layer.previewed:
         raise LookupError('the value range is not known yet')
     boxes = split(layer.data, box)
     stride = 1 if index is not None else first_stride(layer.data, box)

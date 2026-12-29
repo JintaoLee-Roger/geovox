@@ -78,6 +78,8 @@ An example: a volume of 1182 × 1902 × 724 samples (6.5 GB) on a server, seen t
 was there after 1.1 s. While a slice was dragged, a frame took 5 ms; about 0.6 s after it stopped, it was sharp. Raw binary, SEG-Y and Zarr
 gave about the same. Keep **Full resolution while dragging** off on such a connection: then only a slice or two arrive on the way.
 
+What geovox does about a slow connection, and why: [Designed for ssh](remote.md).
+
 Is the disk of the server slow as well? See [Large volumes on slow storage](how-it-works.md#large-volumes-on-slow-storage).
 
 ## Mouse and keyboard

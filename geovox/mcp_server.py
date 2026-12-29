@@ -353,7 +353,35 @@ async def remove_mesh_layer(object_id: str, name: str, pane: str | None = None) 
     return await SceneClient().remove_mesh_layer(object_id, name, pane=pane)
 
 
-@mcp.tool(description='Remove a points, lines or mesh object. ' + WRITE_SCOPE)
+CustomData = Annotated[dict[str, Any] | None, Field(description='plain values: numbers, text, lists; the script gets them as they are')]
+CustomFiles = Annotated[dict[str, str] | None, Field(description=(
+    'name: path of a file that this MCP process reads. A .npy becomes a typed array with a shape (float32, not float64, to '
+    'be drawn), any other file, e.g. a .glb model, an ArrayBuffer'))]
+
+
+def _custom_data(data, files):
+    return {**(data or {}), **{k: np.load(p, allow_pickle=False) if p.endswith('.npy') else Path(p).read_bytes()
+                               for k, p in (files or {}).items()}}
+
+
+@mcp.tool(description='Add or replace an object that your own script draws with three.js: what geovox has no tool for. '
+          'script: JavaScript source, or the path of a .js file of this machine, with '
+          '"export default function ({ THREE, group, data, redraw, animate }) { group.add(...); }"; positions are sample '
+          'indices. The guide has the details. Then call wait_ready, which raises the error of the script if it has one, and '
+          'capture. Only for viewers started with allow_scripts. ' + WRITE_SCOPE)
+async def upsert_custom(object_id: str, script: str, data: CustomData = None, files: CustomFiles = None, pane: str | None = None,
+                        name: str | None = None, visible: bool | None = None, clip: bool | None = None) -> dict[str, Any]:
+    options = {k: v for k, v in dict(name=name, visible=visible, clip=clip).items() if v is not None}
+    return await SceneClient().upsert_custom(object_id, script, _custom_data(data, files), pane=pane, **options)
+
+
+@mcp.tool(description='Change some of the data of a custom object, or its script; the rest stays and is not sent again. ' + WRITE_SCOPE)
+async def update_custom(object_id: str, data: CustomData = None, files: CustomFiles = None, script: str | None = None,
+                        pane: str | None = None) -> dict[str, Any]:
+    return await SceneClient().update_custom(object_id, _custom_data(data, files), script=script, pane=pane)
+
+
+@mcp.tool(description='Remove a points, lines, mesh or custom object. ' + WRITE_SCOPE)
 async def remove_object(object_id: str, pane: str | None = None) -> dict[str, Any]:
     return await SceneClient().remove_object(object_id, pane=pane)
 
@@ -407,6 +435,7 @@ async def remove_layer(layer: str, pane: str | None = None) -> dict[str, Any]:
 
 
 @mcp.tool(description="A volume layer's data changed: pages update the content, their view stays. "
+          'Call it after every write to a file that is shown: it is not watched, pages would go on showing old values. '
           'path replaces the layer with a .npy file or .zarr array read by the viewer server (a new '
           'prediction, same shape). Without path, region {"x": [start, stop], ...} (or none for all) '
           'says where a file the server reads was changed in place. layer: a name, omitted = the base '

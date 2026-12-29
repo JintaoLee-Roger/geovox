@@ -41,12 +41,13 @@ export class Recorder {
     this.matrix = [A * a + C * b, B * a + D * b, A * c + C * d, B * c + D * d, A * e + C * f + E, B * e + D * f + F];
   }
   translate(x, y) { this.transform(1, 0, 0, 1, x, y); }
+  scale(x, y) { this.transform(x, 0, 0, y, 0, 0); }
   rotate(angle) { this.transform(Math.cos(angle), Math.sin(angle), -Math.sin(angle), Math.cos(angle), 0, 0); }
   at(x, y) {
     const [a, b, c, d, e, f] = this.matrix;
     return [near(a * x + c * y + e), near(b * x + d * y + f)];
   }
-  get scale() { return Math.hypot(this.matrix[0], this.matrix[1]); }
+  get zoom() { return Math.hypot(this.matrix[0], this.matrix[1]); }
 
   beginPath() { this.path = []; }
   moveTo(x, y) { this.path.push(['M', ...this.at(x, y)]); }
@@ -74,7 +75,7 @@ export class Recorder {
     this.curve(x, y + k, x + k, y, x + r, y);
     this.closePath();
   }
-  stroke() { this._add({ stroke: this.strokeStyle, width: near(this.lineWidth * this.scale) }); }
+  stroke() { this._add({ stroke: this.strokeStyle, width: near(this.lineWidth * this.zoom) }); }
   fill() { this._add({ fill: this.fillStyle }); }
   _add(style) {
     if (this.path.length) this.ops.push({ kind: 'path', d: this.path, alpha: this.globalAlpha, ...style });
@@ -90,13 +91,13 @@ export class Recorder {
     this.measure.textBaseline = 'alphabetic';
     const baseline = y - above + this.measure.measureText(text).actualBoundingBoxAscent;
     const [X, Y] = this.at(x, baseline);
-    this.ops.push({ kind: 'text', text, x: X, y: Y, size: near(this.size * this.scale), bold: this.weight >= 600,
+    this.ops.push({ kind: 'text', text, x: X, y: Y, size: near(this.size * this.zoom), bold: this.weight >= 600,
       align: this.textAlign, angle: near(Math.atan2(this.matrix[1], this.matrix[0]) * 180 / Math.PI), color: this.fillStyle });
   }
 
   ramp(x, y, width, height, colors) {
     const [X, Y] = this.at(x, y);
-    this.ops.push({ kind: 'ramp', x: X, y: Y, width: near(width * this.scale), height: near(height * this.scale), colors });
+    this.ops.push({ kind: 'ramp', x: X, y: Y, width: near(width * this.zoom), height: near(height * this.zoom), colors });
   }
   image(x, y, width, height) { this.ops.push({ kind: 'image', x, y, width, height }); }
 }

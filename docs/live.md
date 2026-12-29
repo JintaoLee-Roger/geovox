@@ -47,3 +47,9 @@ page = viewer.page()                                                # the one op
 await page.wait_ready()                                             # shows all of the above
 image = await page.capture()
 ```
+
+```{important}
+geovox does not watch your arrays and files. A page keeps the slices it has received and shows them again without asking, so
+after `volume[...] = x`, or after another program has written to an open file, call `refresh_layer`. Without it you may see
+the old values, and no error tells you. Changes made through `refresh_layer`, `update_slice` and `add_layer` are shown by themselves.
+```

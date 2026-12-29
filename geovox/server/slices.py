@@ -52,6 +52,7 @@ class Request:
         self.live = bool(m.get('live'))    # while it is dragged: other places follow
         self.moved = bool(m.get('moved'))  # by the user: before slices that only wait
         self.held = m.get('held')          # epoch of the parts that the page has of this place
+        self.have = set(m.get('have') or ())  # uids of layers that the page has kept of this place
         self.time = time.monotonic()
 
     def urgency(self):
@@ -240,8 +241,22 @@ class Plane:
             self.plan = _Plan(self, request.layers)
         elif uids < set(plan.uids) and not plan.done:
             plan.keep(uids)
-        if self._task is None and not self.complete:
+        if self.complete:
+            self._let_go()
+        elif self._task is None:
             self._task = asyncio.create_task(self._run())
+
+    def _let_go(self):
+        """Keep nothing of layers that were removed: as long as something holds a file, Windows
+        does not delete it. Only when all is read: a thread may still need them."""
+        uids = {l.uid for l in (*self.viewer.layers, *self.request.layers)}
+        if uids >= set(self.samples):
+            return
+        plan = self.plan
+        plan.keep(uids)
+        self.samples = plan.samples = {u: s for u, s in self.samples.items() if u in uids}
+        if plan.lod is not None:
+            plan.lod = plan.lod[0], {u: a for u, a in plan.lod[1].items() if u in uids}
 
     @property
     def complete(self):
@@ -312,6 +327,7 @@ class Plane:
                 self._close_reader()
         if self.complete:
             self._before = []
+            self._let_go()
         self.changed()
 
     def _close_reader(self):
@@ -554,6 +570,22 @@ class SliceFeed:
             self._leave(self.job.plane)
             self.job = None
 
+    def layers_removed(self):
+        self._let_go()
+        self._wake.set()
+
+    def _let_go(self):
+        """Forget layers that were removed. The page asks again for the slices it shows, but not
+        for hidden ones, nor for one that was on its way when the layer went."""
+        uids = {l.uid for l in self.viewer.layers}
+        if self._left is not None and not uids >= set(self._left.samples):
+            self._left = None
+        job = self.job
+        if job is not None and job.sent:
+            job.request.layers = [l for l in job.request.layers if l.uid in uids]
+            if job.plane.complete:
+                job.plane._let_go()
+
     def close(self):
         if self.job is not None:
             self.job.plane.stop()
@@ -625,6 +657,7 @@ class SliceFeed:
                                               error=str(job.plane.error) or type(job.plane.error).__name__))
                 if wait == 0:
                     continue
+            self._let_go()
             if self.next is not None:
                 self._promote()
                 if self.job is not job:
@@ -675,8 +708,13 @@ class SliceFeed:
         return self.job is not job
 
     async def _send_whole(self, job):
-        """A coarse picture first, then the requested resolution in strips of rows."""
-        layers, request = list(job.request.layers), job.request
+        """A coarse picture first, then the requested resolution in strips of rows. Layers that the
+        page has already are left out, and named; there is no coarse picture then, which would
+        hide them for a moment."""
+        request = job.request
+        layers = [l for l in request.layers if l.uid not in request.have] or list(request.layers)
+        sent = {l.uid for l in layers}
+        kept = [l.uid for l in request.layers if l.uid not in sent]
         raw = [(l, job.values(l)) for l in layers]
         h, w = job.plane.size
         final_f = self._factor(request, (h, w))
@@ -687,7 +725,7 @@ class SliceFeed:
             return codes, [c.wire_dtype(a, f2=l.id in request.f2) for c, (l, a) in zip(codes, raw)]
 
         codes, dtypes = await asyncio.to_thread(look)
-        base = self._base(job, layers, [c.scale for c in codes])
+        base = self._base(job, layers, [c.scale for c in codes], kept=kept)
         fh = -(-h // final_f)
         row_bytes = -(-w // final_f) * sum(WIRE_ITEMSIZE[dtype] for dtype in dtypes)
         job.bytes_left = fh * row_bytes
@@ -697,7 +735,7 @@ class SliceFeed:
         def enc(f, rows=slice(None)):
             return [(l.id, *c.encode(a[::f, ::f][rows], dtype=dtype)) for (l, a), c, dtype in zip(raw, codes, dtypes)]
 
-        if coarse_f > final_f:
+        if coarse_f > final_f and not kept:
             await self._link.send(self._pack(dict(base, stage='coarse', factor=coarse_f, row0=0, final=False),
                                              enc(coarse_f)))
         step = max(1, STRIP_BYTES // row_bytes)

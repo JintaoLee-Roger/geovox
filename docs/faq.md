@@ -157,6 +157,8 @@ No, that is the preview. When the slice stops, it is read at the resolution the 
 during the drag, turn on **Settings → Slices → Full resolution while dragging**, or `Viewer(full_res_drag=True)`.
 Where reading cannot keep up with the mouse, the preview is still shown until the samples come.
 
+A slice you have looked at before comes back sharp at once: the page keeps it.
+
 ## Precision
 
 ### Are 8-bit colors good enough? Is my data changed?

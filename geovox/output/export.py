@@ -20,7 +20,7 @@ from ..server.protocol import WEB_DIR, frame, init_message, lut_frames, page_tit
 
 # every script of the page, also the ones that others import: one that is missing here works in the
 # served page but not in a file
-MODULES = ('app.js', 'panel.js', 'viewer.js', 'input.js', 'camera.js', 'shaders.js', 'scene.js', 'volume.js', 'geometry.js', 'protocol.js',
+MODULES = ('app.js', 'panel.js', 'viewer.js', 'input.js', 'slicecache.js', 'camera.js', 'shaders.js', 'scene.js', 'volume.js', 'geometry.js', 'custom.js', 'protocol.js',
            'colorbar.js', 'axes.js', 'figure.js',
            'vendor/three.module.js', 'vendor/three.core.js')
 POSITION_STEP = 0.02      # largest step of compact mesh positions, in samples
@@ -71,6 +71,9 @@ def _value_step(meta):
 def _geometry(asset, compact, position_step, style):
     """``style``: what the scene sets of the object, its colors decide how exact values have to be."""
     meta, payload, out = {**asset.meta, **style}, asset.payload, _Streams()
+    if meta['kind'] == 'custom':  # only its script knows what is in there
+        out.raw(payload)
+        return out.pack()
     compact = compact and meta['kind'] == 'mesh'  # points and lines are small, and picked exactly
     parts = asset.parts()
     at = parts['positions'][1]
@@ -164,7 +167,7 @@ def build_html(viewer, slices=None, *, scene=None, bits=8, compact=True, missing
     init = init_message(viewer, 'export', 'main', viewer)
     init.update(slices=shown, stops=stops, comparison=False, pick_events=False, change_events=False,
                 scene_base=None, scene_log=[(1, patch)] if patch else [], revision=1,
-                view=dict(init['view'], remember_view=False, volume={}), preview_factors=[1])
+                view=dict(init['view'], remember_view=False, volume={}, preview=True), preview_factors=[1])
     init['layers'] = [dict(layer, preview=True) for layer in init['layers']]
 
     data = {f'lut/{i}': f for i, f in enumerate(f for layer in layers for f in lut_frames(viewer, layer))}
@@ -218,6 +221,7 @@ def _page(title, init, data):
     body.append(f'<script>\n{(WEB_DIR / "offline.js").read_text(encoding="utf-8")}</script>')
     page = (WEB_DIR / 'index.html').read_text(encoding='utf-8')
     head, start, tail = page.partition('<script type="module" src="./app.js"></script>')
+    head = re.sub(r'\s*<script type="importmap">.*?</script>', '', head)  # offline.js makes the one of the file
     if not start:
         raise RuntimeError('index.html does not load app.js')
     head = re.sub(r'<title>.*?</title>', lambda _: f'<title>{html.escape(title)}</title>\n'

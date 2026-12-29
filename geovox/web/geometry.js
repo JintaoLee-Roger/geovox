@@ -20,13 +20,13 @@ export const cachedLut = (cmap) => luts.get(cmap) ?? null;
 // set geometryProgress.onChange = (items) => ..., items = [{ name, loaded, total }].
 export const geometryProgress = { items: new Map(), onChange: null };
 
-function reportProgress(key, entry) {
+export function reportProgress(key, entry) {
   if (entry) geometryProgress.items.set(key, entry);
   else geometryProgress.items.delete(key);
   geometryProgress.onChange?.([...geometryProgress.items.values()]);
 }
 
-async function readGeometry(meta, signal, pane, onBytes, layer = null, part = null) {
+export async function readGeometry(meta, signal, pane, onBytes, layer = null, part = null) {
   const nbytes = part?.nbytes ?? layer?.nbytes ?? meta.nbytes;
   const payload = new Uint8Array(nbytes);
   const query = new URLSearchParams({ pane });

@@ -1,20 +1,18 @@
 // The page shows at most one colorbar: a layer or a value-colored object chosen in
 // Settings (or by update_scene `colorbar`), none when switched off.
-// Layout: a vertical bar on the right, 3/4 of the view height, centered,
-// title on top. Ticks: thin outward lines snapped to the pixel grid,
+// Layout: a vertical bar on the right, 3/4 of the view height, centered. Its title runs upward
+// beside the labels, so a long name does not push the bar into the view. Text as large as that
+// of the axes (axes.font_size). Ticks: thin outward lines snapped to the pixel grid,
 // nice steps with consistent decimals and a typographic minus.
 import { cachedLut } from './geometry.js';
 
 const BAR = 18;      // bar width, CSS px
 const TICK = 5;      // tick length
 const GAP = 4;       // tick to label
-const FONT = 12;     // tick labels
-const TITLE = 13;    // title
-const CLASS = 28;    // height of one class, at most
 const PAD = 2;       // around everything
-const ABOVE = TITLE + 16;               // the title and the space below it
-const BELOW = FONT / 2 + PAD + 1;       // half a tick label
-export const COLORBAR_EXTRA = ABOVE + BELOW;  // height of the canvas beyond the bar
+const POWER = 4;     // from the ×10^k down to the height of the highest label
+const end = (font) => font / 2 + PAD + 1;           // beyond each end of the bar: half a tick label
+export const colorbarExtra = (font) => 2 * end(font);  // height of the canvas beyond the bar
 const FAMILY = 'system-ui, -apple-system, "Segoe UI", sans-serif';
 
 // What the chosen colorbar shows: { name, clim, rgba, classes } or null.
@@ -61,9 +59,15 @@ export function itemKey(item) {
   return JSON.stringify([item.name, item.clim, item.classes, !!item.log]) + (hash >>> 0);
 }
 
-function ticks(lo, hi, height) {
+// How many ticks a bar takes: 4 to 9, fewer when the text is large and the bar short.
+function tickCount(height, font) {
+  const room = Math.max(1, Math.floor(height / (1.6 * font)));
+  return Math.min(room, Math.max(4, Math.min(9, Math.round(height / Math.max(55, 2.5 * font)))));
+}
+
+function ticks(lo, hi, height, font) {
   if (!(hi > lo)) return { values: [lo], step: 1 };
-  const count = Math.max(4, Math.min(9, Math.round(height / 55)));
+  const count = tickCount(height, font);
   const raw = (hi - lo) / count;
   const power = 10 ** Math.floor(Math.log10(raw));
   const unit = raw / power;
@@ -74,8 +78,8 @@ function ticks(lo, hi, height) {
 }
 
 // Ticks of a log bar: powers of ten, and 2 and 5 times them when there are few decades.
-function logTicks(lo, hi, height) {
-  const count = Math.max(4, Math.min(9, Math.round(height / 55)));
+function logTicks(lo, hi, height, font) {
+  const count = tickCount(height, font);
   const first = Math.floor(Math.log10(lo)), last = Math.ceil(Math.log10(hi));
   const every = Math.max(1, Math.ceil((last - first) / count));
   const steps = last - first <= count / 3 ? [1, 2, 5] : [1];
@@ -103,44 +107,68 @@ function formatter(step) {
   };
 }
 
-// Where everything of the colorbar goes, in CSS px, for a bar `height` tall; ctx measures the text.
+// Labels of evenly spaced ticks, and the power of ten taken out of them: from 100000 up and below
+// 0.001 they are written as 1.5 with ×10^k above the bar, unless that makes them no shorter (1520001,
+// 1520002, …). The step decides the decimals, so neighbors never round to the same text.
+function numbers(values, step) {
+  const digits = (texts) => Math.max(...texts.map((s) => s.replace(/\D/g, '').length));
+  const plain = values.map(formatter(step));
+  const power = Math.floor(Math.log10(Math.max(...values.map(Math.abs), step)) + 1e-9);
+  if (power < 5 && power > -4) return { texts: plain, power: 0 };
+  const short = values.map((v) => v / 10 ** power).map(formatter(step / 10 ** power));
+  return digits(short) < digits(plain) ? { texts: short, power } : { texts: plain, power: 0 };
+}
+
+// "×10" and the raised exponent, left aligned at x on the baseline y. draw(text, x, y); font(size) sets the font.
+function drawPower(ctx, power, size, x, y, font, draw) {
+  font(size);
+  draw('×10', x, y);
+  const width = ctx.measureText('×10').width;
+  font(0.75 * size);
+  draw(String(power).replace('-', '−'), x + width + 0.05 * size, y - 0.42 * size);
+}
+
+// Where everything of the colorbar goes, in CSS px, for a bar `height` tall with tick labels of
+// `font` px; ctx measures the text.
 // With named classes: one box per class, the lowest value at the bottom; the bar is shorter when
-// there are few. labels: { s: text, at: 0 (bottom of the bar) to 1 }.
-function layout(ctx, item, height, family) {
+// there are few. labels: { s: text, at: 0 (bottom of the bar) to 1 }; top: the bar's upper end;
+// titleX: the baseline of the title, which is centered on the bar; power: k of the ×10^k above it, or 0.
+function layout(ctx, item, height, font, family) {
   const { classes, clim: [lo, hi] } = item;
-  const maxText = 180;
-  const fit = (s) => {
+  const wanted = height;
+  const fit = (s, maxText = 15 * font) => {
     let out = s;
     while (out.length > 1 && ctx.measureText(out).width > maxText) out = out.slice(0, out.endsWith('…') ? -2 : -1) + '…';
     return out;
   };
-  ctx.font = `${FONT}px ${family}`;
-  let labels;
+  ctx.font = `${font}px ${family}`;
+  let labels, power = 0;
   if (classes) {
-    height = Math.min(height, classes.length * CLASS);
-    const every = Math.ceil((FONT + 2) * classes.length / height);  // more classes than lines of text
+    height = Math.min(height, classes.length * Math.max(28, 1.6 * font));
+    const every = Math.ceil((font + 2) * classes.length / height);  // more classes than lines of text
     labels = classes.map(([, name], i) => ({ s: fit(name), at: (i + 0.5) / classes.length })).filter((_, i) => i % every === 0);
-  } else if (item.log && hi > logLow(item.clim) && logTicks(logLow(item.clim), hi, height).length >= 2) {
-    labels = logTicks(logLow(item.clim), hi, height).map((v) => ({ s: logLabel(v), at: position(item, v) }));
+  } else if (item.log && hi > logLow(item.clim) && logTicks(logLow(item.clim), hi, height, font).length >= 2) {
+    labels = logTicks(logLow(item.clim), hi, height, font).map((v) => ({ s: logLabel(v), at: position(item, v) }));
   } else {
-    const { values, step } = ticks(lo, hi, height);
-    const fmt = formatter(step);
-    labels = values.map((v) => ({ s: fmt(v), at: hi > lo ? position(item, v) : 0.5 }));
+    const { values, step } = ticks(lo, hi, height, font);
+    const written = hi > lo ? numbers(values, step) : { texts: [String(+lo.toPrecision(6)).replace('-', '−')], power: 0 };
+    power = written.power;
+    labels = values.map((v, i) => ({ s: written.texts[i], at: hi > lo ? position(item, v) : 0.5 }));
   }
   const labelWidth = Math.max(...labels.map((l) => ctx.measureText(l.s).width));
-  ctx.font = `${TITLE}px ${family}`;
-  const title = fit(item.name);
-  return { labels, title, height, width: Math.ceil(Math.max(BAR + TICK + GAP + labelWidth, ctx.measureText(title).width) + 2 * PAD),
-    total: Math.ceil(ABOVE + height + BELOW) };
+  ctx.font = `${font + 1}px ${family}`;
+  const title = fit(item.name, wanted);  // the bar of a few classes can be shorter than its title
+  const top = Math.ceil(Math.max(end(font), (ctx.measureText(title).width - height) / 2 + PAD, power ? 1.9 * font + POWER : 0));
+  const titleX = PAD + BAR + TICK + GAP + labelWidth + 0.6 * font + font + 1;
+  return { labels, power, title, titleX, top, height, width: Math.ceil(Math.max(titleX + (title ? 0.3 * font : 0), power ? 3.4 * font : 0) + PAD), total: Math.ceil(height + 2 * top) };
 }
 
-// Draw `item` into `canvas` for a bar `height` CSS px tall; returns { titleSpace, height } (CSS px
-// above the bar; of the bar) so the caller can center the bar itself.
-export function drawColorbar(canvas, item, { height: wanted, dpr = 1, ink = '#222', halo = null }) {
+// Draw `item` into `canvas` for a bar `height` CSS px tall, with text of `font` CSS px. The bar is
+// in the middle of the canvas.
+export function drawColorbar(canvas, item, { height: wanted, font, dpr = 1, ink = '#222', halo = null }) {
   const ctx = canvas.getContext('2d');
   const { classes } = item;
-  const { labels, title, height, width, total } = layout(ctx, item, wanted, FAMILY);
-  const pad = PAD, titleSpace = ABOVE;
+  const { labels, power, title, titleX, top, height, width, total } = layout(ctx, item, wanted, font, FAMILY);
   canvas.width = Math.round(width * dpr);
   canvas.height = Math.round(total * dpr);
   canvas.style.width = width + 'px';
@@ -150,7 +178,7 @@ export function drawColorbar(canvas, item, { height: wanted, dpr = 1, ink = '#22
   const px = (v) => Math.round(v * dpr);
   const line = Math.max(1, Math.round(dpr));            // ~1 CSS px
   const snap = (v) => Math.round(v) + (line % 2) / 2;    // crisp line centers
-  const x0 = px(pad), y0 = px(titleSpace), w = px(BAR), h = px(height);
+  const x0 = px(PAD), y0 = px(top), w = px(BAR), h = px(height);
 
   const text = (s, x, y) => {
     if (halo) {
@@ -163,10 +191,18 @@ export function drawColorbar(canvas, item, { height: wanted, dpr = 1, ink = '#22
     ctx.fillText(s, x, y);
   };
 
-  ctx.font = `${px(TITLE)}px ${FAMILY}`;
+  ctx.font = `${px(font + 1)}px ${FAMILY}`;
   ctx.textBaseline = 'alphabetic';
+  ctx.textAlign = 'center';
+  ctx.save();
+  ctx.translate(px(titleX), y0 + Math.round(h / 2));
+  ctx.rotate(-Math.PI / 2);
+  text(title, 0, 0);
+  ctx.restore();
   ctx.textAlign = 'left';
-  text(title, x0, y0 - px(12));
+  if (power) {
+    drawPower(ctx, power, font * dpr, x0, y0 - px(font / 2 + POWER), (size) => { ctx.font = `${size}px ${FAMILY}`; }, text);
+  }
 
   const rows = classes?.length ?? 256;
   const ramp = new OffscreenCanvas(1, rows);
@@ -182,7 +218,7 @@ export function drawColorbar(canvas, item, { height: wanted, dpr = 1, ink = '#22
   ctx.strokeStyle = ink;
   ctx.lineWidth = line;
   ctx.strokeRect(snap(x0), snap(y0), w - line, h - line);
-  ctx.font = `${px(FONT)}px ${FAMILY}`;
+  ctx.font = `${px(font)}px ${FAMILY}`;
   ctx.textBaseline = 'middle';
   ctx.beginPath();
   if (classes) {  // borders between the classes
@@ -203,16 +239,15 @@ export function drawColorbar(canvas, item, { height: wanted, dpr = 1, ink = '#22
     const y = y0 + (1 - at) * (h - line);
     text(s, x0 + w + px(TICK + GAP), y);
   }
-  return { titleSpace, height };
 }
 
 // The colorbar written into a Recorder (figure.js), for a PDF. place({width, height}): its top
 // left corner, in CSS px. Returns its size.
-export function recordColorbar(ctx, item, { height: wanted, ink = '#222222' }, place) {
+export function recordColorbar(ctx, item, { height: wanted, font, ink = '#222222' }, place) {
   const { classes, rgba } = item;
-  const { labels, title, height, width, total } = layout(ctx, item, wanted, 'Arial');
+  const { labels, power, title, titleX, top, height, width, total } = layout(ctx, item, wanted, font, 'Arial');
   const size = { width, height: total }, corner = place(size);
-  const x = corner.x + PAD, y = corner.y + ABOVE;
+  const x = corner.x + PAD, y = corner.y + top;
   Object.assign(ctx, { fillStyle: ink, strokeStyle: ink, lineWidth: 1, globalAlpha: 1, textAlign: 'left', textBaseline: 'alphabetic' });
   const color = (i) => [...rgba.subarray(i * 4, i * 4 + 4)];
   ctx.ramp(x, y, BAR, height, classes ? classes.map(([v]) => color(lutEntry(item, v))).reverse()
@@ -231,9 +266,17 @@ export function recordColorbar(ctx, item, { height: wanted, ink = '#222222' }, p
     }
   }
   ctx.stroke();
-  ctx.font = `${TITLE}px Arial`;
-  ctx.fillText(title, x, y - 12);
-  ctx.font = `${FONT}px Arial`;
-  for (const { s, at } of labels) ctx.fillText(s, x + BAR + TICK + GAP, y + (1 - at) * height + 0.36 * FONT);
+  ctx.font = `${font + 1}px Arial`;
+  ctx.save();
+  ctx.translate(corner.x + titleX, y + height / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.textAlign = 'center';
+  ctx.fillText(title, 0, 0);
+  ctx.restore();
+  if (power) {
+    drawPower(ctx, power, font, x, y - font / 2 - POWER, (size) => { ctx.font = `${size}px Arial`; }, (s, a, b) => ctx.fillText(s, a, b));
+  }
+  ctx.font = `${font}px Arial`;
+  for (const { s, at } of labels) ctx.fillText(s, x + BAR + TICK + GAP, y + (1 - at) * height + 0.36 * font);
   return size;
 }

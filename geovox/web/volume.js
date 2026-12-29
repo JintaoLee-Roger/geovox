@@ -132,7 +132,7 @@ export class VolumeRendering {
       this.error = null;
       this.onChange();
     }
-    if (!want || this.error || want.layer.preview === false) return;  // its value range is not known yet
+    if (!want || this.error || (want.layer.preview === false && this.viewer.view.preview !== false)) return;  // its value range is not known yet
     if (!this._has(want)) this._start(want);
     this._read(this.data);
   }
